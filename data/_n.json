@@ -1,0 +1,44 @@
+[
+  {
+    "course_name": "A",
+    "teacher": "T",
+    "credits": 3,
+    "weeks": [
+      [
+        1,
+        3
+      ]
+    ],
+    "periods": [
+      [
+        0,
+        3,
+        4
+      ]
+    ],
+    "nature": "学位课",
+    "classroom": "",
+    "id": 1
+  },
+  {
+    "course_name": "B",
+    "teacher": "T2",
+    "credits": 2,
+    "weeks": [
+      [
+        5,
+        7
+      ]
+    ],
+    "periods": [
+      [
+        2,
+        1,
+        2
+      ]
+    ],
+    "nature": "",
+    "classroom": "",
+    "id": 2
+  }
+]
