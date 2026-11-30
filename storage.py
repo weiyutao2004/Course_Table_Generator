@@ -17,9 +17,11 @@ import json
 import os
 import shutil
 import sys
+import tempfile
+from contextlib import contextmanager
 from typing import List
 
-from logic import format_periods, format_week_range, parse_periods, parse_week_range
+from logic import format_periods, format_week_range, parse_periods, parse_week_range, validate_course
 from model import Course
 
 
@@ -100,8 +102,7 @@ def save_config(updates: dict) -> None:
     ensure_data_dir()
     cfg = load_config()
     cfg.update(updates)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    _write_json(CONFIG_PATH, cfg)
     print(f"[storage] 已保存配置到 {CONFIG_PATH}")
 
 
@@ -119,8 +120,7 @@ def save_to_json(courses: List[Course], path: str) -> None:
     """
     ensure_data_dir()
     data = [c.to_dict() for c in courses]
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    _write_json(path, data)
     print(f"[storage] 已保存 {len(courses)} 门课程到 {path}")
 
 
@@ -137,10 +137,71 @@ def load_from_json(path: str) -> List[Course]:
     if not os.path.exists(path):
         print(f"[storage] 文件不存在: {path}")
         return []
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         data = json.load(f)
-    courses = [Course.from_dict(d) for d in data]
+    if not isinstance(data, list):
+        raise ValueError("课程 JSON 必须是数组")
+    courses = _read_courses(((number, row, "") for number, row in enumerate(data, 1)), "条")
     print(f"[storage] 已从 {path} 加载 {len(courses)} 门课程")
+    return courses
+
+
+def _write_json(path, data):
+    with _atomic_write(path, encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+@contextmanager
+def _atomic_write(path, **options):
+    """Replace the destination only after a complete, flushed write."""
+    path = os.path.abspath(path)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=os.path.dirname(path),
+            prefix=".course-table-", suffix=".tmp", delete=False, **options,
+        ) as stream:
+            temp_path = stream.name
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def _read_courses(rows, unit):
+    courses = []
+    legacy_groups = {}
+    csv_groups = {}
+    for number, row, csv_key in rows:
+        try:
+            course = Course.from_dict(row)
+            validate_course(course)
+            metadata = (course.course_name, course.teacher, course.credits, course.nature)
+            if csv_key:
+                previous = csv_groups.get(csv_key)
+                if previous is not None and previous[0] != metadata:
+                    raise ValueError("同一个 course_key 的课程信息必须一致")
+                group = previous[1] if previous else None
+                csv_groups[csv_key] = (metadata, group or course)
+            elif course.sessions is None:
+                # Legacy files represented each change of time or room as another record.
+                group = legacy_groups.get(metadata)
+                legacy_groups[metadata] = group or course
+            else:
+                group = None
+
+            if group is not None:
+                for session in course.arrangements():
+                    if session not in group.sessions:
+                        group.sessions.append(session)
+            else:
+                course.sessions = course.arrangements()
+                courses.append(course)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"第 {number} {unit}：{error}") from error
     return courses
 
 
@@ -149,62 +210,61 @@ def load_from_json(path: str) -> List[Course]:
 # ---------------------------------------------------------------------------
 
 def save_to_csv(courses: List[Course], path: str) -> None:
-    """
-    将课程列表保存为 CSV 文件。
-
-    CSV 列：course_name, teacher, credits, weeks, periods, classroom
-
-    Args:
-        courses: 课程列表
-        path:    文件路径
-    """
+    """Export one editable row per arrangement, grouped by course_key."""
     ensure_data_dir()
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["course_name", "teacher", "credits", "weeks", "periods", "nature", "classroom"])
-        for c in courses:
-            writer.writerow([
-                c.course_name,
-                c.teacher,
-                str(c.credits),
-                format_week_range(c.weeks),
-                format_periods(c.periods),
-                c.nature,
-                c.classroom,
-            ])
+    with _atomic_write(path, encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["course_name", "teacher", "credits", "weeks", "periods",
+                         "nature", "classroom", "course_key", "session_teacher"])
+        for number, course in enumerate(courses, 1):
+            for session in course.arrangements():
+                writer.writerow([
+                    course.course_name, course.teacher, str(course.credits),
+                    format_week_range(session.weeks), format_periods(session.periods),
+                    course.nature, session.classroom, number, session.teacher,
+                ])
     print(f"[storage] 已保存 {len(courses)} 门课程到 {path}")
 
 
 def load_from_csv(path: str) -> List[Course]:
-    """
-    从 CSV 文件加载课程列表。
-
-    Args:
-        path: 文件路径
-
-    Returns:
-        List[Course] — 课程列表
-    """
+    """Read existing CSV files and optionally group rows by course_key."""
     if not os.path.exists(path):
         print(f"[storage] 文件不存在: {path}")
         return []
 
-    courses: List[Course] = []
-    with open(path, "r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
+    def course_rows(reader):
         for row in reader:
+            if not any(row.values()):
+                continue
             try:
-                course = Course(
-                    course_name=row.get("course_name", "").strip(),
-                    teacher=row.get("teacher", "").strip(),
-                    credits=float(row.get("credits", 0)),
-                    weeks=parse_week_range(row.get("weeks", "")),
-                    periods=parse_periods(row.get("periods", "")),
-                    nature=row.get("nature", "").strip(),
-                    classroom=row.get("classroom", "").strip(),
-                )
-                courses.append(course)
-            except (ValueError, KeyError) as e:
-                print(f"[storage] 跳过无效行: {row} — 错误: {e}")
-    print(f"[storage] 已从 {path} 加载 {len(courses)} 门课程")
-    return courses
+                if None in row or None in row.values():
+                    raise ValueError("列数与表头不一致")
+                course = {
+                    "course_name": row["course_name"].strip(),
+                    "teacher": row.get("teacher", "").strip(),
+                    "credits": float(row.get("credits", "") or 0),
+                    "nature": row.get("nature", "").strip(),
+                }
+                session = {
+                    "weeks": parse_week_range(row.get("weeks", "")),
+                    "periods": parse_periods(row.get("periods", "")),
+                    "classroom": row.get("classroom", "").strip(),
+                }
+                group = row.get("course_key", "").strip()
+                teacher = row.get("session_teacher", "").strip()
+                if group or teacher:
+                    course["sessions"] = [dict(session, teacher=teacher)]
+                else:
+                    course.update(session)
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"第 {reader.line_num} 行：{error}") from error
+            yield reader.line_num, course, group
+
+    with open(path, "r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, strict=True)
+        try:
+            if not reader.fieldnames or "course_name" not in reader.fieldnames:
+                raise ValueError("CSV 缺少 course_name 表头")
+            return _read_courses(course_rows(reader), "行")
+        except csv.Error as error:
+            raise ValueError(f"第 {reader.line_num} 行：{error}") from error

@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import datetime
 import re
-import threading
-import time
+import math
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from model import Course
@@ -74,90 +74,97 @@ def parse_week_range(weeks_str: str) -> List[Tuple[int, int]]:
 
     cleaned = weeks_str.strip().rstrip("周").strip()
     result: List[Tuple[int, int]] = []
-    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    parts = [p.strip() for p in re.split(r"[,，]", cleaned) if p.strip()]
 
     for part in parts:
-        if "-" in part:
-            nums = part.split("-")
-            if len(nums) != 2:
-                raise ValueError(f"无效的周数范围格式: {part}")
-            start, end = int(nums[0].strip()), int(nums[1].strip())
-            if start > end:
-                raise ValueError(f"周数范围起始大于终止: {part}")
-            result.append((start, end))
-        else:
-            week = int(part.strip())
-            result.append((week, week))
+        match = re.fullmatch(r"([0-9]+)\s*(?:-\s*([0-9]+))?", part.rstrip("周").strip())
+        if not match:
+            raise ValueError(f"无效的周数范围：{part}")
+        start = int(match[1])
+        end = int(match[2] or match[1])
+        if not 1 <= start <= end:
+            raise ValueError(f"周数必须从 1 开始，起始周不能晚于结束周：{part}")
+        result.append((start, end))
 
     return result
 
 
 def parse_periods(periods_str: str) -> List[Tuple[int, int, int]]:
-    """
-    解析节次字符串为 (weekday, start, end) 元组列表。
-
-    支持格式：
-        "周二3-4节"          → [(1, 3, 4)]
-        "周二3-4节,周三5-6节" → [(1, 3, 4), (2, 5, 6)]
-        "周五3节"            → [(4, 3, 3)]  （单节）
-
-    Raises:
-        ValueError: 当解析失败时
-    """
-    if not periods_str or not periods_str.strip():
-        return []
-
-    result: List[Tuple[int, int, int]] = []
-    raw_parts = [p.strip() for p in periods_str.split(",") if p.strip()]
-
-    for part in raw_parts:
-        weekday = _parse_weekday(part)
-        rest = _strip_weekday(part)
-        rest = rest.rstrip("节").strip()
-
-        if "-" in rest:
-            nums = rest.split("-")
-            if len(nums) != 2:
-                raise ValueError(f"无效的节次格式: {part}")
-            start, end = int(nums[0].strip()), int(nums[1].strip())
+    """解析周二3-4节、Tue 3-4 或 2 3-4 等格式。"""
+    result = []
+    for part in re.split(r"[,，]", periods_str):
+        part = part.strip()
+        if not part:
+            continue
+        match = re.fullmatch(
+            r"(周[一二三四五六日天]|[a-zA-Z]+|[1-7](?=\s))\s*"
+            r"([0-9]+)(?:\s*-\s*([0-9]+))?\s*节?", part
+        )
+        if not match:
+            raise ValueError(f"无效的星期或节次：{part}")
+        day, first, last = match.groups()
+        day = day.replace("周天", "周日")
+        if day in WEEKDAY_NAMES_CN:
+            weekday = WEEKDAY_NAMES_CN.index(day)
+        elif day.isdigit():
+            weekday = int(day) - 1
+        elif day.lower() in WEEKDAY_MAP_EN:
+            weekday = WEEKDAY_MAP_EN[day.lower()]
         else:
-            start = end = int(rest.strip())
-
-        if start > end:
-            raise ValueError(f"节次起始大于终止: {part}")
+            raise ValueError(f"无效的星期：{day}")
+        start, end = int(first), int(last or first)
+        if not 1 <= start <= end <= NUM_PERIODS:
+            raise ValueError(f"节次必须在 1–{NUM_PERIODS} 之间，起始节不能晚于结束节：{part}")
         result.append((weekday, start, end))
-
     return result
 
 
+def validate_course(course: Course) -> None:
+    """Validate a complete course from any input format before it enters the app."""
+    if not isinstance(course.course_name, str) or not course.course_name.strip():
+        raise ValueError("请输入课程名")
+    if any(not isinstance(value, str) for value in (course.teacher, course.nature)):
+        raise ValueError("教师及课程性质必须是文本")
+    if type(course.credits) not in (int, float) or not math.isfinite(course.credits) or course.credits < 0:
+        raise ValueError("学分必须是非负数字")
+    if type(course.id) is not int or course.id < 0:
+        raise ValueError("课程 ID 必须是非负整数")
+    if not course.arrangements():
+        raise ValueError("请输入至少一条上课安排")
+    for index, session in enumerate(course.arrangements(), 1):
+        if (not session.weeks or any(
+            len(pair) != 2 or any(type(value) is not int for value in pair)
+            or not 1 <= pair[0] <= pair[1] for pair in session.weeks
+        )):
+            raise ValueError(f"上课安排 {index} 的周数范围无效")
+        if (not session.periods or any(
+            len(slot) != 3 or any(type(value) is not int for value in slot)
+            or not (0 <= slot[0] <= 6 and 1 <= slot[1] <= slot[2] <= NUM_PERIODS)
+            for slot in session.periods
+        )):
+            raise ValueError(f"上课安排 {index} 的星期或节次无效")
+        if not isinstance(session.classroom, str) or not isinstance(session.teacher, str):
+            raise ValueError(f"上课安排 {index} 的教室及教师必须是文本")
 
-def _parse_weekday(s: str) -> int:
-    """从字符串中提取星期几。返回 0=周一 … 6=周日。"""
-    cn_match = re.search(r"周([一二三四五六日])", s)
-    if cn_match:
-        return "一二三四五六日".index(cn_match.group(1))
 
-    en_match = re.search(r"([a-zA-Z]+)", s)
-    if en_match and en_match.group(1).lower() in WEEKDAY_MAP_EN:
-        return WEEKDAY_MAP_EN[en_match.group(1).lower()]
-
-    num_match = re.match(r"\s*(\d+)\s*", s)
-    if num_match:
-        day_num = int(num_match.group(1))
-        if 1 <= day_num <= 7:
-            return day_num - 1
-
-    return 0  # 默认周一
-
-
-def _strip_weekday(s: str) -> str:
-    """从字符串中移除星期几部分，返回剩余部分。"""
-    s = re.sub(r"周[一二三四五六日]", "", s)
-    s = re.sub(r"[a-zA-Z]+\s*", "", s)
-    # 仅移除数字前缀（如 "2 3-4" 中的 "2 "），避免误伤 "周二3-4" → "3-4"
-    s = re.sub(r"^\d+\s+", "", s)
-    return s
-
+def validate_period_times(rows) -> Dict[int, Tuple[str, str]]:
+    """Validate the full timetable in period order."""
+    if not isinstance(rows, (list, tuple)) or len(rows) != NUM_PERIODS:
+        raise ValueError(f"请设置全部 {NUM_PERIODS} 节的作息时间")
+    times = {}
+    previous_end = "00:00"
+    for period, row in enumerate(rows, 1):
+        if not isinstance(row, (list, tuple)) or len(row) != 2 or any(
+            not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value)
+            for value in row
+        ):
+            raise ValueError(f"第 {period} 节请使用 HH:MM 格式")
+        start, end = row
+        if start >= end or start < previous_end:
+            raise ValueError(f"第 {period} 节开始时间必须早于结束时间，且各节不能重叠")
+        times[period] = (start, end)
+        previous_end = end
+    return times
 
 
 # ---------------------------------------------------------------------------
@@ -214,13 +221,11 @@ def generate_schedule(
     }
 
     for course in courses:
-        if not course.is_week_active(week):
-            continue
-        for weekday, start, end in course.periods:
-            if weekday >= num_days:
+        for weekday, start, end, _, _ in course.slots(week):
+            if not 0 <= weekday < num_days:
                 continue
-            for period in range(start, end + 1):
-                if period <= num_periods:
+            for period in range(max(1, start), min(num_periods, end) + 1):
+                if course not in schedule[weekday][period]:
                     schedule[weekday][period].append(course)
 
     return schedule
@@ -240,68 +245,44 @@ def weeks_overlap(weeks_a: List[Tuple[int, int]],
     return False
 
 
-def find_conflicts(
-    course: Course,
-    existing_courses: List[Course],
-) -> List[Tuple[Course, List[Tuple[int, int, int]]]]:
-    """
-    查找与 *course* 上课时间冲突的已有课程。
+def _conflict_slots(course, other):
+    """Yield (weekday, start, end, first week, last week) for actual overlaps."""
+    for first in course.arrangements():
+        for second in other.arrangements():
+            for a_start, a_end in first.weeks:
+                for b_start, b_end in second.weeks:
+                    first_week = max(a_start, b_start)
+                    last_week = min(a_end, b_end)
+                    if first_week > last_week:
+                        continue
+                    for day, start, end in first.periods:
+                        for other_day, other_start, other_end in second.periods:
+                            left, right = max(start, other_start), min(end, other_end)
+                            if day == other_day and left <= right:
+                                yield day, left, right, first_week, last_week
 
-    冲突定义：两门课程有共同上课周，且在相同星期几的节次区间重叠。
 
-    Args:
-        course:          待检查课程（尚未入库）
-        existing_courses:已有课程列表
-
-    Returns:
-        List[Tuple[Course, List[Tuple[int, int, int]]]]
-        — 每个元素为 (冲突课程, 重叠节次列表 [(weekday, start, end), ...])
-    """
-    conflicts: List[Tuple[Course, List[Tuple[int, int, int]]]] = []
+def find_conflicts(course, existing_courses):
+    """Return existing courses and their overlapping weekday/period ranges."""
+    conflicts = []
     for other in existing_courses:
-        # 同一门课程不与自己比较：
-        #  - 相同对象（直接跳过）
-        #  - 有新课程有真实 ID 且与已有课程 ID 相同时跳过
-        if other is course:
+        if other is course or (course.id and course.id == other.id):
             continue
-        if course.id and other.id == course.id:
-            continue
-        # 无共同上课周则不算冲突
-        if not weeks_overlap(course.weeks, other.weeks):
-            continue
-        # 检查节次是否在同一星期重叠
-        overlaps: List[Tuple[int, int, int]] = []
-        for wd_a, sa, ea in course.periods:
-            for wd_b, sb, eb in other.periods:
-                if wd_a == wd_b and sa <= eb and sb <= ea:
-                    overlaps.append((wd_a, max(sa, sb), min(ea, eb)))
-        if overlaps:
-            conflicts.append((other, overlaps))
+        slots = sorted({overlap[:3] for overlap in _conflict_slots(course, other)})
+        if slots:
+            conflicts.append((other, slots))
     return conflicts
 
 
-def format_conflict_message(
-    course: Course,
-    conflicts: List[Tuple[Course, List[Tuple[int, int, int]]]],
-) -> str:
-    """将冲突结果格式化为适合弹窗显示的文本。"""
-    if not conflicts:
-        return ""
-    lines = [
-        f"课程「{course.course_name}」与以下课程上课时间冲突：",
-        "",
-    ]
-    for other, overlaps in conflicts:
-        period_parts = []
-        for wd, s, e in overlaps:
-            if s == e:
-                period_parts.append(f"{WEEKDAY_NAMES_CN[wd]}{s}节")
-            else:
-                period_parts.append(f"{WEEKDAY_NAMES_CN[wd]}{s}-{e}节")
-        other_info = f"「{other.course_name}」({other.teacher})"
-        lines.append(f"  · {other_info}   冲突时段：{'、'.join(period_parts)}")
-    lines.append("")
-    lines.append("说明：周数范围有交集，且同一星期节次重叠即判定为冲突。")
+def format_conflict_message(course, conflicts):
+    lines = []
+    for other, _ in conflicts:
+        details = []
+        for day, start, end, first, last in sorted(set(_conflict_slots(course, other))):
+            weeks = format_week_range([(first, last)])
+            periods = format_periods([(day, start, end)])
+            details.append(f"第 {weeks} 周 {periods}")
+        lines.append(f"「{course.course_name}」与「{other.course_name}」：{'、'.join(details)}")
     return "\n".join(lines)
 
 
@@ -410,108 +391,60 @@ def get_current_time() -> Tuple[int, int]:
 # 课前提醒
 # ---------------------------------------------------------------------------
 
-def check_reminders(
-    courses: List[Course],
-    current_week: int,
-    reminder_minutes: int = 30,
-    callback=None,
-) -> List[Course]:
-    """
-    检查是否有课程即将开始（在 *reminder_minutes* 分钟内），
-    若有则调用 callback(course) 回调函数。
-
-    Args:
-        courses:          课程列表
-        current_week:     当前周数
-        reminder_minutes: 提前提醒的分钟数
-        callback:         回调函数，接收一个 Course 参数
-
-    Returns:
-        List[Course] — 即将上课的课程列表
-    """
-    upcoming: List[Course] = []
+def check_reminders(courses, current_week, reminder_minutes=30, callback=None):
+    """Check the provided week against today's local clock."""
     today = get_current_weekday()
     now_hour, now_minute = get_current_time()
-    now_minutes = now_hour * 60 + now_minute
-
+    now = now_hour * 60 + now_minute
+    upcoming = []
     for course in courses:
-        if not course.is_week_active(current_week):
-            continue
-        for weekday, start, end in course.periods:
-            if weekday != today:
+        for day, start, _, _, _ in course.slots(current_week):
+            if day != today or start not in PERIOD_TIMES:
                 continue
-            start_str = PERIOD_TIMES.get(start, ("00:00", "00:00"))[0]
-            start_hour, start_minute = int(start_str[:2]), int(start_str[3:5])
-            class_start_minutes = start_hour * 60 + start_minute
-            diff = class_start_minutes - now_minutes
-            if 0 <= diff <= reminder_minutes:
+            hour, minute = map(int, PERIOD_TIMES[start][0].split(":"))
+            if 0 <= hour * 60 + minute - now <= reminder_minutes:
                 upcoming.append(course)
                 if callback:
                     callback(course)
-                break  # 避免同一课程重复提醒
-
+                break
     return upcoming
 
 
+@dataclass(frozen=True)
+class UpcomingClass:
+    course: Course
+    start: datetime.datetime
+    end: datetime.datetime
+    classroom: str
+    teacher: str
 
-class ReminderScheduler:
-    """
-    课前提醒调度器。
-
-    在后台线程中每隔 *interval* 秒检查一次是否有课程即将开始。
-    """
-
-    def __init__(
-        self,
-        courses: List[Course],
-        current_week_func,
-        callback=None,
-        interval: int = 60,
-        reminder_minutes: int = 30,
-    ):
-        self.courses = courses
-        self.current_week_func = current_week_func
-        self.callback = callback
-        self.interval = interval
-        self.reminder_minutes = reminder_minutes
-        self._thread: Optional[threading.Thread] = None
-        self._running = False
-        self._notified: set = set()
-
-    def start(self):
-        """启动提醒线程。"""
-        if self._running:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        """停止提醒线程。"""
-        self._running = False
-
-    def _run(self):
-        """线程主循环。"""
-        while self._running:
-            week = self.current_week_func()
-            check_reminders(
-                self.courses,
-                week,
-                reminder_minutes=self.reminder_minutes,
-                callback=self.callback,
-            )
-            time.sleep(self.interval)
-
-    def set_courses(self, courses: List[Course]):
-        """更新课程列表。"""
-        self.courses = courses
-        self._notified.clear()
+    @property
+    def key(self):
+        return self.course.id, self.start, self.end, self.classroom, self.teacher
 
 
+def upcoming_classes(courses, term_start, now, period_times, reminder_minutes):
+    """Find actual occurrences within the reminder window, including midnight."""
+    if term_start is None:
+        return []
+    until = now + datetime.timedelta(minutes=reminder_minutes)
+    upcoming = {}
+    for offset in range((until.date() - now.date()).days + 1):
+        date = now.date() + datetime.timedelta(days=offset)
+        if date < term_start:
+            continue
+        week = date_to_week(date, term_start)
+        for course in courses:
+            for day, start, end, room, teacher in course.slots(week):
+                if day != date.weekday() or start not in period_times or end not in period_times:
+                    continue
+                begins = datetime.datetime.combine(date, datetime.time.fromisoformat(period_times[start][0]))
+                ends = datetime.datetime.combine(date, datetime.time.fromisoformat(period_times[end][1]))
+                if now.replace(second=0, microsecond=0) <= begins <= until:
+                    occurrence = UpcomingClass(course, begins, ends, room, teacher)
+                    upcoming[occurrence.key] = occurrence
+    return sorted(upcoming.values(), key=lambda occurrence: occurrence.start)
 
-# ---------------------------------------------------------------------------
-# 课程管理器
-# ---------------------------------------------------------------------------
 
 class CourseManager:
     """课程管理器：维护课程列表，提供增删改查接口。"""
@@ -520,9 +453,15 @@ class CourseManager:
         self.courses: List[Course] = []
         self._next_id: int = 1
 
+    def copy(self):
+        manager = CourseManager()
+        manager.courses = self.get_all()
+        manager._next_id = self._next_id
+        return manager
+
     def add_course(self, course: Course) -> Course:
         """添加一门课程，自动分配 ID。"""
-        if course.id == 0:
+        if course.id == 0 or self.get_course(course.id) is not None:
             course.id = self._next_id
             self._next_id += 1
         elif course.id >= self._next_id:
@@ -551,7 +490,7 @@ class CourseManager:
         if course is None:
             return None
         for key, value in kwargs.items():
-            if hasattr(course, key):
+            if key != "id" and hasattr(course, key):
                 setattr(course, key, value)
         return course
 

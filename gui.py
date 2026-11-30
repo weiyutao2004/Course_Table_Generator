@@ -13,376 +13,215 @@ gui.py
 
 from __future__ import annotations
 
+import csv
 import datetime
+import io
+import math
 import os
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-from typing import List, Dict, Optional
+from dataclasses import replace
 
 from logic import (
-    WEEKDAY_NAMES_CN,
     PERIOD_TIMES,
-    NUM_PERIODS,
-    DEFAULT_TERM_START,
     CourseManager,
-    ReminderScheduler,
-    check_reminders,
-    date_to_week,
+    find_conflicts,
+    format_conflict_message,
     format_periods,
     format_week_range,
     generate_schedule,
     get_current_week,
-    get_current_weekday,
     get_week_date_range,
-    get_week_start_date,
     parse_date_str,
     parse_periods,
     parse_week_range,
+    upcoming_classes,
+    validate_course,
+    validate_period_times,
 )
-from model import Course
+from model import Course, Session
 from storage import (
-    DATA_DIR,
     DEFAULT_JSON_PATH,
     ensure_user_data,
     load_config,
     load_from_csv,
     load_from_json,
-    resource_base,
     save_config,
     save_to_csv,
     save_to_json,
 )
 
-# 课程单元格背景颜色
-COLORS = {
-    "header": "#1a5276",
-    "header_text": "#ffffff",
-    "period_col": "#d5d8dc",
-    "today": "#fff3cd",
-    "cell_empty": "#ffffff",
-    "course_bg_0": "#aed6f1",
-    "course_bg_1": "#abebc9",
-    "course_bg_2": "#f9a8d9",
-    "course_bg_3": "#f5b041",
-    "course_bg_4": "#d7bde2",
-    "course_bg_5": "#a3e4d7",
-    "course_bg_6": "#f8c471",
-}
+from schedule_view import ScheduleTableFrame
+from ui_style import ACCENT, BG, INK, LINE, SUBTLE, SURFACE, Appearance, rounded_rect
 
 
+class CourseInputFrame(ttk.Frame):
+    """Edit course information and its weekly arrangements in one dialog."""
 
-class ScheduleTableFrame(ttk.Frame):
-    """课表表格显示组件。
-
-    使用 Grid 布局，每行代表一个节次，每列代表一天。
-    支持多节次课程的 rowspan 显示。
-    """
-
-    _cell_labels: List[List[Optional[tk.Label]]]
-
-    def __init__(self, parent, *args, **kwargs):
-        super().__init__(parent, *args, **kwargs)
-        self._cell_labels = []
-        self._build_table()
-
-    def _build_table(self):
-        """初始化表头和固定行/列。"""
-        for child in self.grid_slaves():
-            child.destroy()
-
-        self._cell_labels = [[None] * 8 for _ in range(NUM_PERIODS + 1)]
-
-        # --- 表头行 ---
-        corner = tk.Label(self, text="节次", bg=COLORS["header"],
-                          fg=COLORS["header_text"], height=2,
-                          font=("微软雅黑", 10, "bold"))
-        corner.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
-
-        for d in range(7):
-            label = tk.Label(
-                self,
-                text=WEEKDAY_NAMES_CN[d],
-                bg=COLORS["header"],
-                fg=COLORS["header_text"],
-                height=2,
-                font=("微软雅黑", 10, "bold"),
-            )
-            label.grid(row=0, column=d + 1, sticky="nsew", padx=1, pady=1)
-            self._cell_labels[0][d + 1] = label
-
-
-        # --- 节次行标题 + 内容单元格 ---
-        for p in range(1, NUM_PERIODS + 1):
-            time_info = PERIOD_TIMES.get(p, ("", ""))
-            period_text = f"{p}\n{time_info[0]}-{time_info[1]}"
-            label = tk.Label(
-                self, text=period_text,
-                bg=COLORS["period_col"],
-                height=2,
-                font=("微软雅黑", 8),
-            )
-            label.grid(row=p, column=0, sticky="nsew", padx=1, pady=1)
-            self._cell_labels[p][0] = label
-
-            for d in range(7):
-                cell = tk.Label(
-                    self, text="",
-                    bg=COLORS["cell_empty"],
-                    height=2,
-                    font=("微软雅黑", 8),
-                    relief="solid",
-                    borderwidth=0.5,
-                    anchor="nw",
-                    padx=3,
-                    pady=2,
-                )
-                cell.grid(row=p, column=d + 1, sticky="nsew", padx=1, pady=1)
-                self._cell_labels[p][d + 1] = cell
-
-        # 行列权重 + 最小尺寸，确保缩放时单元格不塌陷
-        for r in range(NUM_PERIODS + 1):
-            self.grid_rowconfigure(r, weight=1, minsize=50)
-        for col in range(8):
-            self.grid_columnconfigure(col, weight=1, minsize=60)
-
-
-    def update_table(
-        self,
-        schedule: Dict[int, Dict[int, List[Course]]],
-        today: Optional[int] = None,
-    ):
-        """用课表数据更新表格显示。"""
-        # 清空所有单元格
-        for r in range(1, NUM_PERIODS + 1):
-            for c in range(1, 8):
-                if self._cell_labels[r][c]:
-                    self._cell_labels[r][c].config(
-                        text="", bg=COLORS["cell_empty"],
-                        highlightthickness=0,
-                    )
-                    # 重置 grid（移除可能的 rowspan）
-                    self._cell_labels[r][c].grid(
-                        row=r, column=c, sticky="nsew", padx=1, pady=1
-                    )
-
-        color_keys = ["course_bg_0", "course_bg_1", "course_bg_2",
-                      "course_bg_3", "course_bg_4", "course_bg_5", "course_bg_6"]
-        color_idx = 0
-        cell_assignments: List[tuple] = []
-
-        for weekday in range(7):
-            for period in range(1, NUM_PERIODS + 1):
-                courses_here = schedule.get(weekday, {}).get(period, [])
-                for course in courses_here:
-                    for wd, s, e in course.periods:
-                        if wd == weekday and s <= period <= e:
-                            cell_assignments.append((weekday, s, e, course, s))
-                            break
-
-        # 去重
-        seen: set = set()
-        unique = []
-        for wd, s, e, course, sort_key in cell_assignments:
-            key = (wd, s, course.id)
-            if key not in seen:
-                seen.add(key)
-                unique.append((wd, s, e, course, sort_key))
-
-        unique.sort(key=lambda x: (x[4], x[0]))
-
-        for weekday, start_p, end_p, course, _ in unique:
-            span = end_p - start_p + 1
-            if start_p + span - 1 > NUM_PERIODS:
-                span = NUM_PERIODS - start_p + 1
-
-            label = self._cell_labels[start_p][weekday + 1]
-            if label is None:
-                continue
-
-            color = COLORS[color_keys[color_idx % len(color_keys)]]
-            color_idx += 1
-
-            text = course.course_name
-            if course.classroom:
-                text += f"\n{course.classroom}"
-
-            label.config(
-                text=text,
-                bg=color,
-                height=2,
-                font=("微软雅黑", 8),
-                anchor="center",
-            )
-            label.grid(row=start_p, column=weekday + 1, rowspan=span,
-                       sticky="nsew", padx=1, pady=1)
-
-            # 隐藏 rowspan 覆盖的单元格（仅 grid_remove，不要重新 grid，
-            # 否则空白单元格会重新出现并遮挡 rowspan 标签）
-            for r in range(start_p + 1, start_p + span):
-                if r <= NUM_PERIODS and self._cell_labels[r][weekday + 1] is not None:
-                    covered = self._cell_labels[r][weekday + 1]
-                    covered.grid_remove()
-
-            # 高亮今日（使用边框突出，不覆盖课程背景颜色）
-            if today is not None and weekday == today:
-                label.config(highlightbackground="#e74c3c",
-                             highlightthickness=2)
-
-            
-
-# ---------------------------------------------------------------------------
-# 课程输入表单
-# ---------------------------------------------------------------------------
-
-class CourseInputFrame(ttk.LabelFrame):
-    """课程录入表单组件。"""
-
-    def __init__(self, parent, on_add_callback=None, *args, **kwargs):
-        super().__init__(parent, text="添加课程", *args, **kwargs)
-        self.on_add_callback = on_add_callback
-        self._build_widgets()
-
-    def _build_widgets(self):
-        """构建表单控件。"""
-        # 第一行：课程名、教师、学分
-        ttk.Label(self, text="课程名：").grid(row=0, column=0, sticky="e", padx=5, pady=3)
-        self.name_entry = ttk.Entry(self, width=15)
-        self.name_entry.grid(row=0, column=1, padx=5, pady=3)
-
-        ttk.Label(self, text="教师：").grid(row=0, column=2, sticky="e", padx=5, pady=3)
-        self.teacher_entry = ttk.Entry(self, width=10)
-        self.teacher_entry.grid(row=0, column=3, padx=5, pady=3)
-
-        ttk.Label(self, text="学分：").grid(row=0, column=4, sticky="e", padx=5, pady=3)
-        self.credits_entry = ttk.Entry(self, width=6)
-        self.credits_entry.grid(row=0, column=5, padx=5, pady=3)
-
-        # 第二行：周数范围、节次、教室
-        ttk.Label(self, text="周数范围：").grid(row=1, column=0, sticky="e", padx=5, pady=3)
-        self.weeks_entry = ttk.Entry(self, width=15)
-        self.weeks_entry.grid(row=1, column=1, padx=5, pady=3)
-        self.weeks_entry.insert(0, "2-11")
-
-        ttk.Label(self, text="节次：").grid(row=1, column=2, sticky="e", padx=5, pady=3)
-        self.periods_entry = ttk.Entry(self, width=20)
-        self.periods_entry.grid(row=1, column=3, padx=5, pady=3)
-        self.periods_entry.insert(0, "周二3-4节")
-
-        ttk.Label(self, text="教室：").grid(row=1, column=4, sticky="e", padx=5, pady=3)
-        self.classroom_entry = ttk.Entry(self, width=10)
-        self.classroom_entry.grid(row=1, column=5, padx=5, pady=3)
-
-        # 按钮
-        self.add_btn = ttk.Button(self, text="添加课程", command=self._on_add)
-        self.add_btn.grid(row=2, column=0, padx=5, pady=5)
-
-        self.clear_btn = ttk.Button(self, text="清空表单", command=self._clear_form)
-        self.clear_btn.grid(row=2, column=1, padx=5, pady=5)
-
-        ttk.Label(self, text="格式说明：周数如 2-11 或 1,3,5；"
-                              "节次如 周二3-4节 或 周三5-6节,周五7-8节",
-                  foreground="#888888", font=("微软雅黑", 8)).grid(
-            row=2, column=2, columnspan=6, sticky="w", padx=5, pady=5)
-
-    def _on_add(self):
-        """处理添加课程按钮点击。"""
-        try:
-            course = Course(
-                course_name=self.name_entry.get().strip(),
-                teacher=self.teacher_entry.get().strip(),
-                credits=float(self.credits_entry.get().strip() or "0"),
-                weeks=parse_week_range(self.weeks_entry.get()),
-                periods=parse_periods(self.periods_entry.get()),
-                classroom=self.classroom_entry.get().strip(),
-            )
-            if not course.course_name:
-                raise ValueError("请输入课程名称")
-            if not course.weeks:
-                raise ValueError("请输入周数范围")
-            if not course.periods:
-                raise ValueError("请输入节次")
-
-            if self.on_add_callback:
-                self.on_add_callback(course)
-            self._clear_form()
-        except ValueError as e:
-            messagebox.showerror("输入错误", str(e))
-
-    def _clear_form(self):
-        """清空表单。"""
-        self.name_entry.delete(0, tk.END)
-        self.teacher_entry.delete(0, tk.END)
-        self.credits_entry.delete(0, tk.END)
-        self.weeks_entry.delete(0, tk.END)
-        self.weeks_entry.insert(0, "2-11")
-        self.periods_entry.delete(0, tk.END)
-        self.periods_entry.insert(0, "周二3-4节")
-        self.classroom_entry.delete(0, tk.END)
-
-
-
-# ---------------------------------------------------------------------------
-# 课程列表侧边栏
-# ---------------------------------------------------------------------------
-
-class CourseListFrame(ttk.LabelFrame):
-    """课程列表组件，显示所有课程并支持删除。"""
-
-    def __init__(self, parent, manager: CourseManager,
-                 on_refresh=None, on_change=None, *args, **kwargs):
-        super().__init__(parent, text="课程列表", *args, **kwargs)
-        self.manager = manager
-        self.on_refresh = on_refresh
-        self.on_change = on_change
-        self._build_widgets()
-
-    def _build_widgets(self):
-        self.tree = ttk.Treeview(
-            self,
-            columns=("name", "teacher", "credits", "weeks", "periods", "nature", "classroom"),
-            show="headings",
-            height=8,
+    def __init__(self, parent, appearance, on_save, course=None):
+        p = appearance.px
+        super().__init__(parent, padding=p(18))
+        self.on_save = on_save
+        self.course = course
+        self.columnconfigure((0, 1), weight=1, uniform="course_fields")
+        self.rowconfigure(6, weight=1)
+        title = "编辑课程" if course else "添加课程"
+        ttk.Label(self, text=title, style="Title.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, p(9))
         )
-        headings = [
-            ("name", "课程名", 90),
-            ("teacher", "教师", 60),
-            ("credits", "学分", 40),
-            ("weeks", "周数", 70),
-            ("periods", "节次", 100),
-            ("nature", "课程性质", 70),
-            ("classroom", "教室", 60),
-        ]
-        for col, text, width in headings:
-            self.tree.heading(col, text=text)
-            self.tree.column(col, width=width, stretch=True)
-        self.tree.pack(fill="both", expand=True, padx=5, pady=5)
+        self.entries = {}
+        fields = (
+            ("course_name", "课程名"), ("teacher", "默认教师"),
+            ("credits", "学分"), ("nature", "课程性质"),
+        )
+        for index, (key, label) in enumerate(fields):
+            row, column = divmod(index, 2)
+            ttk.Label(self, text=label).grid(row=row * 2 + 1, column=column, sticky="w", padx=p(4))
+            entry = ttk.Entry(self, width=16)
+            entry.grid(row=row * 2 + 2, column=column, sticky="ew", padx=p(4), pady=(p(3), p(6)))
+            if course:
+                entry.insert(0, str(getattr(course, key)))
+            self.entries[key] = entry
+        self.name_entry = self.entries["course_name"]
+        ttk.Label(self, text="上课安排").grid(row=5, column=0, columnspan=2, sticky="w", pady=(p(3), p(4)))
+        editor = ttk.Frame(self)
+        editor.grid(row=6, column=0, columnspan=2, sticky="nsew")
+        self.sessions = tk.Text(
+            editor, width=43, height=5, wrap="word", font=appearance.body,
+            background=SURFACE, foreground=INK, insertbackground=INK,
+            relief="flat", highlightbackground=LINE, highlightcolor=ACCENT,
+            highlightthickness=1, padx=p(6), pady=p(4),
+        )
+        self.sessions.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(editor, orient="vertical", command=self.sessions.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.sessions.configure(yscrollcommand=scrollbar.set)
+        if course:
+            rows = io.StringIO()
+            writer = csv.writer(rows, delimiter="|", lineterminator="\n")
+            for session in course.arrangements():
+                row = [format_week_range(session.weeks), format_periods(session.periods),
+                       session.classroom]
+                if session.teacher:
+                    row.append(session.teacher)
+                writer.writerow(row)
+            self.sessions.insert("1.0", rows.getvalue())
+        else:
+            self.sessions.insert("1.0", "2-11 | 周二3-4节 | ")
+        ttk.Label(self, text="每行一条：周数 | 节次 | 教室 | 教师（可选）\n例：2-4 | 周五1-4节 | 306教室",
+                  style="Muted.TLabel", wraplength=p(340), justify="left").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(p(5), 0)
+        )
+        actions = ttk.Frame(self)
+        actions.grid(row=8, column=0, columnspan=2, sticky="e", pady=(p(12), 0))
+        ttk.Button(actions, text="取消", command=parent.destroy).pack(side="left", padx=(0, p(8)))
+        self.add_btn = ttk.Button(actions, text="保存课程" if course else "添加课程",
+                                  style="Primary.TButton", command=self._save)
+        self.add_btn.pack(side="left")
+        for entry in self.entries.values():
+            entry.bind("<Return>", lambda _: self._save())
 
-        # 删除按钮
-        btn_frame = ttk.Frame(self)
-        btn_frame.pack(fill="x", padx=5, pady=5)
-        ttk.Button(btn_frame, text="删除选中",
-                   command=self._delete_selected).pack(
-            side="left", fill="x", expand=True, padx=2)
-        ttk.Button(btn_frame, text="刷新",
-                   command=self._refresh).pack(
-            side="right", fill="x", expand=True, padx=2)
+    def _save(self):
+        dialog = self.winfo_toplevel()
+        try:
+            sessions = []
+            reader = csv.reader(io.StringIO(self.sessions.get("1.0", "end-1c")),
+                                delimiter="|", skipinitialspace=True, strict=True)
+            for row in reader:
+                if not any(cell.strip() for cell in row):
+                    continue
+                if not 2 <= len(row) <= 4:
+                    raise ValueError(f"第 {reader.line_num} 行请填写周数和节次，教室与教师可留空")
+                weeks, periods, classroom, teacher = ([cell.strip() for cell in row] + [""] * 4)[:4]
+                try:
+                    sessions.append(Session(parse_week_range(weeks), parse_periods(periods), classroom, teacher))
+                except ValueError as error:
+                    raise ValueError(f"第 {reader.line_num} 行：{error}") from error
+            values = {key: entry.get().strip() for key, entry in self.entries.items()}
+            try:
+                values["credits"] = float(values["credits"] or "0")
+            except ValueError as error:
+                raise ValueError("学分必须是非负数字") from error
+            course = Course(**values, sessions=sessions, id=self.course.id if self.course else 0)
+            validate_course(course)
+        except (ValueError, csv.Error) as error:
+            messagebox.showerror("输入错误", str(error), parent=dialog)
+            return
+        if self.on_save(course):
+            dialog.destroy()
+
+
+class CourseListFrame(ttk.Frame):
+    """课程列表组件，支持查看和删除。"""
+
+    def __init__(self, parent, appearance, manager, on_delete, on_course):
+        super().__init__(parent)
+        self.manager = manager
+        self.on_delete = on_delete
+        self.on_course = on_course
+        p = appearance.px
+
+        header = ttk.Frame(self)
+        header.pack(fill="x", pady=(0, p(14)))
+        ttk.Label(header, text="全部课程", style="Title.TLabel").pack(side="left")
+        self.delete_button = ttk.Button(header, text="删除选中", command=self._delete_selected)
+        self.delete_button.pack(side="right")
+        self.delete_button.state(["disabled"])
+
+        panel = ttk.Frame(self, style="Surface.TFrame")
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
+        headings = (
+            ("name", "课程名", 175),
+            ("teacher", "教师", 82),
+            ("credits", "学分", 56),
+            ("weeks", "周数", 76),
+            ("periods", "节次", 146),
+            ("nature", "课程性质", 90),
+            ("classroom", "教室", 95),
+        )
+        self.tree = ttk.Treeview(panel, columns=[key for key, _, _ in headings],
+                                 show="headings")
+        for key, title, width in headings:
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=p(width), minwidth=p(width), stretch=True,
+                             anchor="center" if key == "credits" else "w")
+        self.tree.tag_configure("alternate", background=SUBTLE)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ybar = ttk.Scrollbar(panel, orient="vertical", command=self.tree.yview)
+        xbar = ttk.Scrollbar(panel, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        self.tree.bind("<<TreeviewSelect>>", self._change_selection)
+        self.tree.bind("<Double-1>", self._open_selected)
+        self.tree.bind("<Return>", self._open_selected)
+
+    def _change_selection(self, _event):
+        self.delete_button.state(["!disabled"] if self.tree.selection() else ["disabled"])
+
+    def _open_selected(self, event):
+        row = self.tree.identify_row(event.y) if event.type == tk.EventType.ButtonPress else self.tree.focus()
+        if row:
+            course = self.manager.get_course(int(row))
+            if course is not None:
+                self.on_course(course)
 
     def refresh(self):
         """刷新课程列表显示。"""
         for item in self.tree.get_children():
             self.tree.delete(item)
-        for course in self.manager.get_all():
-            self.tree.insert("", "end",
-                             values=(
-                                 course.course_name,
-                                 course.teacher,
-                                 str(course.credits),
-                                 format_week_range(course.weeks),
-                                 format_periods(course.periods),
-                                 course.nature,
-                                 course.classroom,
-                             ),
-                             iid=str(course.id))
+        for index, course in enumerate(self.manager.get_all()):
+            sessions = course.arrangements()
+            weeks = sorted({week for session in sessions for week in session.weeks})
+            rooms = dict.fromkeys(room for _, _, _, room, _ in course.slots() if room)
+            schedule = format_periods(sessions[0].periods) if len(sessions) == 1 else f"{len(sessions)} 条安排"
+            self.tree.insert(
+                "", "end", iid=str(course.id), tags=("alternate",) if index % 2 else (),
+                values=(course.course_name, course.teacher, str(course.credits),
+                        format_week_range(weeks), schedule, course.nature, "、".join(rooms)),
+            )
 
     def _delete_selected(self):
         """删除选中的课程。"""
@@ -390,73 +229,39 @@ class CourseListFrame(ttk.LabelFrame):
         if not selected:
             messagebox.showwarning("提示", "请先选择要删除的课程")
             return
-        for item_id in selected:
-            course_id = int(item_id)
-            self.manager.remove_course(course_id)
-        self.refresh()
-        if self.on_refresh:
-            self.on_refresh()
-        if self.on_change:
-            self.on_change()
+        self.on_delete({int(item_id) for item_id in selected})
 
-    def _refresh(self):
-        """内部刷新按钮。"""
-        self.refresh()
-        if self.on_refresh:
-            self.on_refresh()
-
-
-
-# ---------------------------------------------------------------------------
-# 主窗口
-# ---------------------------------------------------------------------------
 
 class MainApp:
-    """
-    主窗口类。
-
-    布局：
-        ┌─────────────────────────────────────────┐
-        │  工具栏：导入 / 导出 / 刷新 / 周数选择   │
-        ├─────────────────────────────────────────┤
-        │  课表表格                               │
-        ├────────────────────┬───────────────────┤
-        │  课程录入表单       │  课程列表         │
-        └────────────────────┴───────────────────┘
-    """
+    """课程表和课程管理主窗口。"""
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("课程课表生成器")
-        # 默认窗口大小；课表区域超出时自动出现滚动条
-        self.root.geometry("1180x800")
-        self.root.update_idletasks()
-        # 窗口居中显示
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        w, h = 1180, 800
-        x = max(0, (sw - w) // 2)
-        y = max(0, (sh - h) // 2)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-        # 允许缩小窗口：缩小后课表区保留自然尺寸并出现滚动条，
-        # 不会再出现“窗口小了只显示一半”的情况
-        self.root.minsize(850, 580)
+        self.root.configure(background=BG)
+        self.appearance = Appearance(root)
+        self._set_initial_geometry()
 
         # 数据模型
         self.manager = CourseManager()
         self.current_week = tk.IntVar(value=1)
-        self.reminder_enabled = tk.BooleanVar(value=False)
-        self.reminder_minutes = tk.IntVar(value=30)
+        config = load_config()
+        self.reminder_enabled = config.get("reminder_enabled") is True
+        minutes = config.get("reminder_minutes")
+        self.reminder_minutes = minutes if type(minutes) is int and 1 <= minutes <= 120 else 30
+        self.term_start = self._parse_term_start(config.get("term_start"))
+        self.period_times = PERIOD_TIMES.copy()
+        if "period_times" in config:
+            try:
+                self.period_times = validate_period_times(config["period_times"])
+            except ValueError:
+                pass
+        history = config.get("reminder_history", [])
+        self._notified = {key for key in history if isinstance(key, str)} if isinstance(history, list) else set()
+        self._reminder_job = None
+        self._load_error = None
 
-        # 学期起始日期（从配置文件加载，可自定义）
-        self.term_start: datetime.date = self._load_term_start()
-        self.term_start_str = tk.StringVar(value=self.term_start.isoformat())
-
-        # 提醒调度器
-        self._reminder_scheduler: Optional[ReminderScheduler] = None
-
-        self._build_menu()
-        self._build_toolbar()
+        self._build_header()
         self._build_content()
 
         # 加载默认数据
@@ -472,345 +277,483 @@ class MainApp:
         # 启动提醒检查（如果启用）
         self._update_reminder_state()
 
-    def _build_menu(self):
-        """构建菜单栏。"""
-        menubar = tk.Menu(self.root)
-        self.root.config(menu=menubar)
+    def _set_initial_geometry(self):
+        p = self.appearance.px
+        screen_width, screen_height = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        width = min(p(1232), int(screen_width * .91))
+        height = min(p(838), int(screen_height * .86))
+        left, top = (screen_width - width) // 2, (screen_height - height) // 2
+        self.root.geometry(f"{width}x{height}+{left}+{top}")
+        self.root.minsize(min(p(442), width), min(p(380), height))
 
-        file_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="文件", menu=file_menu)
-        file_menu.add_command(label="导入 JSON...", command=self._import_json)
-        file_menu.add_command(label="导入 CSV...", command=self._import_csv)
-        file_menu.add_separator()
-        file_menu.add_command(label="导出 JSON...", command=self._export_json)
-        file_menu.add_command(label="导出 CSV...", command=self._export_csv)
-        file_menu.add_separator()
-        file_menu.add_command(label="退出", command=self.root.quit)
+    def _build_header(self):
+        p = self.appearance.px
+        bar = ttk.Frame(self.root, style="Surface.TFrame", padding=(p(17), p(9)))
+        bar.pack(fill="x")
+        bar.columnconfigure(1, weight=1)
 
-        tools_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="工具", menu=tools_menu)
-        tools_menu.add_command(label="清空全部课程", command=self._clear_all)
-        tools_menu.add_command(label="显示本周课程", command=self._show_week_courses)
+        brand = ttk.Frame(bar, style="Surface.TFrame")
+        brand.grid(row=0, column=0, sticky="w")
+        size = p(33)
+        icon = tk.Canvas(brand, width=size, height=size, background=SURFACE, highlightthickness=0)
+        icon.pack(side="left", padx=(0, p(8)))
+        rounded_rect(icon, 0, 0, size, size, p(9), fill=ACCENT)
+        rounded_rect(icon, p(8), p(10), p(25), p(25), p(3),
+                     outline=SURFACE, width=p(1.5), fill="")
+        icon.create_line(p(8), p(15), p(25), p(15), fill=SURFACE, width=p(1.5))
+        for x in (13, 20):
+            icon.create_line(p(x), p(8), p(x), p(12), fill=SURFACE, width=p(1.5))
+        ttk.Label(brand, text="课程课表", style="Brand.TLabel").pack(side="left")
 
-    def _build_toolbar(self):
-        """构建工具栏。"""
-        toolbar = ttk.Frame(self.root)
-        toolbar.pack(fill="x", padx=10, pady=5)
+        self.view = tk.StringVar(value="schedule")
+        navigation = ttk.Frame(bar, style="Surface.TFrame")
+        for value, label in (("schedule", "周课表"), ("courses", "课程管理")):
+            ttk.Radiobutton(navigation, text=label, value=value, variable=self.view,
+                            style="Nav.TRadiobutton", command=self._show_view).pack(
+                side="left", padx=(0, p(4))
+            )
 
-        ttk.Button(toolbar, text="刷新课表",
-                   command=self.refresh_schedule).pack(side="left", padx=5)
+        actions = ttk.Frame(bar, style="Surface.TFrame")
+        actions.grid(row=0, column=2, sticky="e")
+        more = ttk.Menubutton(actions, text="更多")
+        more.pack(side="left", padx=(0, p(7)))
+        menu = tk.Menu(more, tearoff=False)
+        more.configure(menu=menu)
+        menu.add_command(label="导入 JSON…", command=self._import_json)
+        menu.add_command(label="导入 CSV…", command=self._import_csv)
+        menu.add_command(label="导出 JSON…", command=self._export_json)
+        menu.add_command(label="导出 CSV…", command=self._export_csv)
+        menu.add_separator()
+        menu.add_command(label="保存课表", command=lambda: self._save_courses(show_message=True))
+        menu.add_command(label="显示本周课程", command=self._show_week_courses)
+        menu.add_command(label="学期与提醒设置…", command=self._open_settings)
+        menu.add_command(label="作息时间表…", command=self._open_period_times)
+        menu.add_separator()
+        menu.add_command(label="清空全部课程", command=self._clear_all)
+        ttk.Button(actions, text="＋ 添加课程", style="Primary.TButton",
+                   command=self._open_add_course).pack(side="left")
+        tk.Frame(self.root, background=LINE, height=p(1)).pack(fill="x")
 
-        ttk.Button(toolbar, text="保存课表",
-                   command=lambda: self._save_courses(show_message=True)).pack(
-            side="left", padx=5)
-
-        ttk.Label(toolbar, text="当前周数：").pack(side="left", padx=5)
-        self.week_spinbox = tk.Spinbox(
-            toolbar, from_=1, to=60, width=4,
-            textvariable=self.current_week,
-            font=("微软雅黑", 10),
-        )
-        self.week_spinbox.pack(side="left", padx=5)
-
-        ttk.Button(toolbar, text="设为当前周",
-                   command=self._set_current_week).pack(side="left", padx=5)
-
-        # 选定的周对应的日期范围（周数变动后自动更新）
-        self.week_date_label = ttk.Label(
-            toolbar, text="", foreground="#0b5394",
-            font=("微软雅黑", 9, "bold"),
-        )
-        self.week_date_label.pack(side="left", padx=8)
-
-        ttk.Label(toolbar, text=f"今天是{WEEKDAY_NAMES_CN[get_current_weekday()]}",
-                  font=("微软雅黑", 9, "bold")).pack(side="left", padx=8)
-
-        # 学期起始日期设置
-        ttk.Label(toolbar, text="起始日期：").pack(side="left", padx=5)
-        self.term_start_entry = tk.Entry(
-            toolbar, width=12, textvariable=self.term_start_str,
-            font=("微软雅黑", 10),
-        )
-        self.term_start_entry.pack(side="left", padx=2)
-        self.term_start_entry.bind(
-            "<Return>", lambda _e: self._apply_term_start()
-        )
-        ttk.Button(toolbar, text="设置",
-                   command=self._apply_term_start).pack(side="left", padx=2)
-        ttk.Label(toolbar, text="(YYYY-MM-DD)", foreground="#888888",
-                  font=("微软雅黑", 8)).pack(side="left", padx=2)
-
-        # 提醒开关
-        self.reminder_chk = ttk.Checkbutton(
-            toolbar, text="课前提醒",
-            variable=self.reminder_enabled,
-            command=self._toggle_reminder,
-        )
-        self.reminder_chk.pack(side="right", padx=5)
-
-        ttk.Label(toolbar, text="提前(分钟)：").pack(side="right", padx=2)
-        self.reminder_spin = tk.Spinbox(
-            toolbar, from_=1, to=120, width=4,
-            textvariable=self.reminder_minutes,
-        )
-        self.reminder_spin.pack(side="right", padx=2)
-
+        def resize_header(event):
+            compact = event.width < (
+                brand.winfo_reqwidth() + navigation.winfo_reqwidth() +
+                actions.winfo_reqwidth() + p(70)
+            )
+            navigation.grid(row=int(compact), column=0 if compact else 1,
+                            columnspan=3 if compact else 1, sticky="w" if compact else "",
+                            pady=(p(5), 0) if compact else 0)
+        bar.bind("<Configure>", resize_header)
 
     def _build_content(self):
-        """构建主内容区域。
+        p = self.appearance.px
+        self.content = ttk.Frame(self.root, padding=(p(17), p(13), p(17), p(14)))
+        self.content.pack(fill="both", expand=True)
+        self.schedule_page = ttk.Frame(self.content)
+        self.schedule_page.columnconfigure(0, weight=1)
+        self.schedule_page.rowconfigure(1, weight=1)
 
-        布局：
-            ┌───────────────────────────────────────────┐
-            │  课程录入表单（占满整行宽度）                │
-            ├──────────────────────────────┬────────────┤
-            │  课表表格（可滚动，跟随窗口缩放）│  课程列表  │
-            └──────────────────────────────┴────────────┘
-        """
-        # ---- 顶部：课程录入表单 ----
-        self.input_frame = CourseInputFrame(
-            self.root, on_add_callback=self._on_course_added
+        toolbar = ttk.Frame(self.schedule_page)
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, p(12)))
+        toolbar.columnconfigure(0, weight=1)
+        self.week_heading = ttk.Label(toolbar, style="Title.TLabel")
+        self.week_heading.grid(row=0, column=0, sticky="w")
+        self.week_date_label = ttk.Label(toolbar, style="Muted.TLabel")
+        self.week_date_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(p(2), 0))
+
+        controls = ttk.Frame(toolbar)
+        ttk.Button(controls, text="‹", width=2, command=lambda: self._step_week(-1)).pack(side="left")
+        self.week_spinbox = ttk.Spinbox(controls, from_=1, to=60, width=4,
+                                       textvariable=self.current_week, justify="center",
+                                       validate="key",
+                                       validatecommand=(self.root.register(self._valid_week), "%P"))
+        self.week_spinbox.pack(side="left", padx=p(5))
+        ttk.Button(controls, text="›", width=2, command=lambda: self._step_week(1)).pack(side="left")
+        self.current_week_button = ttk.Button(
+            controls, command=lambda: self._set_to_actual_week() if self.term_start else self._open_settings()
         )
-        self.input_frame.pack(fill="x", padx=10, pady=(5, 0))
+        self.current_week_button.pack(side="left", padx=(p(8), 0))
 
-        # ---- 下方：课表 + 右侧课程列表 ----
-        content = ttk.Frame(self.root)
-        content.pack(fill="both", expand=True, padx=10, pady=5)
-        self._content = content
+        def resize_toolbar(event):
+            width = event.width
+            controls_width = controls.winfo_reqwidth()
+            if width < controls_width + p(135):
+                controls.grid(row=2, column=0, rowspan=1, sticky="w", pady=(p(6), 0))
+            elif width < controls_width + self.week_date_label.winfo_reqwidth() + p(20):
+                controls.grid(row=0, column=1, rowspan=1, sticky="e", pady=0)
+            else:
+                controls.grid(row=0, column=1, rowspan=2, sticky="se", pady=0)
+        toolbar.bind("<Configure>", resize_toolbar)
 
-        content.grid_columnconfigure(0, weight=3)  # 课表占大部分宽度
-        content.grid_columnconfigure(1, weight=1)
-        content.grid_rowconfigure(0, weight=1)
-
-        # 课表表格（带滚动条，窗口缩小时不至于显示不全）
-        table_container = ttk.LabelFrame(content, text="本周课表")
-        table_container.grid(row=0, column=0, sticky="nsew", padx=5, pady=5)
-
-        # 滚动画布
-        self._table_canvas = tk.Canvas(
-            table_container, borderwidth=0, highlightthickness=0,
-            height=480,  # 固定高度，超出则滚动
-        )
-        vsbar = ttk.Scrollbar(table_container, orient="vertical",
-                              command=self._table_canvas.yview)
-        hsbar = ttk.Scrollbar(table_container, orient="horizontal",
-                              command=self._table_canvas.xview)
-        self._table_canvas.configure(yscrollcommand=vsbar.set,
-                                     xscrollcommand=hsbar.set)
-
-        # 布局
-        self._table_canvas.grid(row=0, column=0, sticky="nsew", padx=5, pady=5)
-        vsbar.grid(row=0, column=1, sticky="ns", padx=(0, 5))
-        hsbar.grid(row=1, column=0, sticky="ew", pady=(0, 5))
-        table_container.grid_columnconfigure(0, weight=1)
-        table_container.grid_rowconfigure(0, weight=1)
-
-        # 将表格放入画布
-        self.table_frame = ScheduleTableFrame(self._table_canvas)
-        self._table_window_id = self._table_canvas.create_window(
-            (0, 0), window=self.table_frame, anchor="nw"
-        )
-
-        # 画布尺寸变化时，拉伸表格以填满窗口；
-        # 窗口小于表格自然大小时，保留自然尺寸并出现滚动条，
-        # 从而避免“窗口小了就只显示一半”的问题。
-        def _on_canvas_configure(event):
-            cw, ch = event.width, event.height
-            try:
-                req_w = self.table_frame.winfo_reqwidth()
-                req_h = self.table_frame.winfo_reqheight()
-            except tk.TclError:
-                return
-            target_w = max(cw, req_w)
-            target_h = max(ch, req_h)
-            self._table_canvas.itemconfigure(
-                self._table_window_id, width=target_w, height=target_h
-            )
-            self._table_canvas.configure(
-                scrollregion=self._table_canvas.bbox("all")
-            )
-
-        self._table_canvas.bind("<Configure>", _on_canvas_configure)
-
-        # 鼠标滚轮滚动（仅当鼠标指针位于课表上方时才滚动课表，
-        # 不会干扰课程列表等其它控件的自身滚动）
-        def _on_mousewheel(event):
-            try:
-                under = self.root.winfo_containing(
-                    event.x_root, event.y_root
-                )
-            except Exception:
-                under = None
-            if under is None:
-                return
-            w = under
-            while w is not None and w is not self.root:
-                if w is self._table_canvas:
-                    if event.delta:
-                        # Windows: delta 是 120 的倍数，上滚为正
-                        step = int(-event.delta / 120)
-                        self._table_canvas.yview_scroll(step, "units")
-                    return
-                w = w.master
-
-        self._table_canvas.bind_all("<MouseWheel>", _on_mousewheel)
-
-        # 右侧：课程列表
-        right_panel = ttk.Frame(content)
-        right_panel.grid(row=0, column=1, sticky="nsew", padx=5, pady=5)
-        right_panel.grid_rowconfigure(0, weight=1)
-
+        border = tk.Frame(self.schedule_page, background=LINE, padx=p(1), pady=p(1))
+        border.grid(row=1, column=0, sticky="nsew")
+        self.table_frame = ScheduleTableFrame(border, self.appearance, self._show_course)
+        self.table_frame.pack(fill="both", expand=True)
         self.course_list = CourseListFrame(
-            right_panel, self.manager,
-            on_refresh=self.refresh_schedule,
-            on_change=self._save_courses,
+            self.content, self.appearance, self.manager,
+            on_delete=self._delete_courses,
+            on_course=self._show_course,
         )
-        self.course_list.pack(fill="both", expand=True, pady=5)
+        self._show_view()
 
-    def _on_course_added(self, course: Course):
-        """当表单添加课程时调用。"""
-        self.manager.add_course(course)
+    def _show_view(self):
+        self.schedule_page.pack_forget()
+        self.course_list.pack_forget()
+        page = self.course_list if self.view.get() == "courses" else self.schedule_page
+        page.pack(fill="both", expand=True)
+
+    def _open_dialog(self, title):
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        dialog.title(title)
+        dialog.configure(background=BG)
+        dialog.transient(self.root)
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        return dialog
+
+    def _place_dialog(self, dialog, focus):
+        dialog.update_idletasks()
+        width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
+        dialog.geometry(f"+{x}+{y}")
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        focus.focus_set()
+
+    def _open_add_course(self, course=None):
+        dialog = self._open_dialog("编辑课程" if course else "添加课程")
+        form = CourseInputFrame(dialog, self.appearance,
+                                lambda updated: self._on_course_added(updated, dialog), course)
+        form.pack(fill="both", expand=True)
+        self._place_dialog(dialog, form.name_entry)
+
+    def _open_settings(self):
+        p = self.appearance.px
+        dialog = self._open_dialog("学期与提醒设置")
+        panel = ttk.Frame(dialog, padding=p(22))
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="学期与提醒", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="学期起始日期").pack(anchor="w", pady=(p(12), p(4)))
+        start = tk.StringVar(value=(self.term_start or datetime.date.today()).isoformat())
+        entry = ttk.Entry(panel, textvariable=start, width=24)
+        entry.pack(fill="x")
+        ttk.Label(panel, text="日期格式  YYYY-MM-DD", style="Muted.TLabel").pack(anchor="w", pady=(p(4), 0))
+
+        enabled = tk.BooleanVar(value=self.reminder_enabled)
+        minutes = tk.StringVar(value=str(self.reminder_minutes))
+        ttk.Checkbutton(panel, text="启用课前提醒", variable=enabled).pack(anchor="w", pady=(p(12), p(5)))
+        timing = ttk.Frame(panel)
+        timing.pack(anchor="w")
+        ttk.Label(timing, text="提前").pack(side="left")
+        minutes_entry = ttk.Spinbox(timing, from_=1, to=120, width=5, textvariable=minutes)
+        minutes_entry.pack(side="left", padx=p(6))
+        ttk.Label(timing, text="分钟").pack(side="left")
+
+        def save():
+            value = minutes.get().strip()
+            if not value.isascii() or not value.isdecimal() or len(value) > 3 or not 1 <= int(value) <= 120:
+                messagebox.showerror("提醒时间无效", "请输入 1 到 120 之间的分钟数。", parent=dialog)
+                return
+            date = self._parse_term_start(start.get())
+            if date is None:
+                messagebox.showerror("日期错误", "请输入有效的起始日期，例如 2026-09-01。", parent=dialog)
+                return
+            updates = {"term_start": date.isoformat(), "reminder_enabled": enabled.get(),
+                       "reminder_minutes": int(value)}
+            if not self._save_settings(updates, dialog):
+                return
+            date_changed = self.term_start != date
+            self.term_start = date
+            self.reminder_enabled = enabled.get()
+            self.reminder_minutes = int(value)
+            if date_changed:
+                self._set_to_actual_week()
+            self.refresh_schedule()
+            self._update_reminder_state()
+            dialog.destroy()
+
+        actions = ttk.Frame(panel)
+        actions.pack(anchor="e", pady=(p(16), 0))
+        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side="left", padx=(0, p(8)))
+        ttk.Button(actions, text="保存设置", style="Primary.TButton", command=save).pack(side="left")
+        for field in (entry, minutes_entry):
+            field.bind("<Return>", lambda _: save())
+        self._place_dialog(dialog, entry)
+
+    def _open_period_times(self):
+        p = self.appearance.px
+        dialog = self._open_dialog("作息时间表")
+        panel = ttk.Frame(dialog, padding=p(17))
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="作息时间表", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="填写每节的开始和结束时间（HH:MM）",
+                  style="Muted.TLabel").pack(anchor="w", pady=(p(3), p(9)))
+        grid = ttk.Frame(panel)
+        grid.pack(fill="x")
+        fields = {}
+        for column, periods in enumerate((range(1, 7), range(7, 13))):
+            group = ttk.Frame(grid)
+            group.grid(row=0, column=column, padx=(0, p(10) if column == 0 else 0))
+            for index, period in enumerate(periods):
+                ttk.Label(group, text=f"{period:02d}").grid(row=index, column=0, padx=(0, p(4)))
+                entries = []
+                for offset, value in enumerate(self.period_times[period], 1):
+                    entry = ttk.Entry(group, width=6, justify="center")
+                    entry.grid(row=index, column=offset, padx=p(2), pady=p(2))
+                    entry.insert(0, value)
+                    entries.append(entry)
+                fields[period] = entries
+
+        def reset():
+            for period, entries in fields.items():
+                for entry, value in zip(entries, PERIOD_TIMES[period]):
+                    entry.delete(0, "end")
+                    entry.insert(0, value)
+
+        def save():
+            rows = [[entry.get().strip() for entry in fields[period]] for period in PERIOD_TIMES]
+            try:
+                times = validate_period_times(rows)
+            except ValueError as error:
+                messagebox.showerror("作息时间无效", str(error), parent=dialog)
+                return
+            if self._save_settings({"period_times": rows}, dialog):
+                self.period_times = times
+                self.refresh_schedule()
+                self._update_reminder_state()
+                dialog.destroy()
+
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", pady=(p(12), 0))
+        ttk.Button(actions, text="恢复默认", command=reset).pack(side="left")
+        ttk.Button(actions, text="保存作息", style="Primary.TButton", command=save).pack(side="right")
+        self._place_dialog(dialog, fields[1][0])
+
+    def _save_settings(self, updates, dialog):
+        try:
+            save_config(updates)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("保存设置失败", str(error), parent=dialog)
+            return False
+        return True
+
+    def _show_course(self, course):
+        p = self.appearance.px
+        dialog = self._open_dialog("课程详情")
+        panel = ttk.Frame(dialog, padding=p(18))
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=course.course_name, style="Title.TLabel",
+                  wraplength=p(330)).pack(anchor="w")
+        metadata = " · ".join(filter(None, (course.teacher, f"{course.credits:g} 学分", course.nature)))
+        ttk.Label(panel, text=metadata, style="Muted.TLabel").pack(anchor="w", pady=(p(4), p(10)))
+        details = ttk.Frame(panel)
+        details.pack(fill="both", expand=True)
+        rows = self._describe_arrangements(course, with_time=True)
+        text = tk.Text(details, height=min(len(rows) * 2, 8), width=43, wrap="word",
+                       font=self.appearance.body, background=SURFACE, foreground=INK,
+                       relief="flat", padx=p(6), pady=p(4))
+        text.pack(side="left", fill="both", expand=True)
+        bar = ttk.Scrollbar(details, orient="vertical", command=text.yview)
+        bar.pack(side="right", fill="y")
+        text.configure(yscrollcommand=bar.set)
+        text.insert("1.0", "\n".join(rows))
+        text.configure(state="disabled")
+
+        def edit():
+            dialog.destroy()
+            self._open_add_course(course)
+
+        actions = ttk.Frame(panel)
+        actions.pack(anchor="e", pady=(p(12), 0))
+        ttk.Button(actions, text="编辑课程", command=edit).pack(side="left", padx=(0, p(7)))
+        close = ttk.Button(actions, text="关闭", command=dialog.destroy)
+        close.pack(side="left")
+        self._place_dialog(dialog, close)
+
+    def _describe_arrangements(self, course, week=None, *, with_time=False):
+        rows = []
+        for session in course.arrangements(week):
+            times = []
+            for day, start, end in session.periods:
+                label = format_periods([(day, start, end)])
+                if with_time:
+                    label += f"（{self.period_times[start][0]}–{self.period_times[end][1]}）"
+                times.append(label)
+            rows.append(" · ".join(filter(None, (
+                f"第 {format_week_range(session.weeks)} 周" if week is None else "",
+                "、".join(times), session.classroom, session.teacher or course.teacher,
+            ))))
+        return rows
+
+    def _delete_courses(self, course_ids):
+        staged = self.manager.copy()
+        for course_id in course_ids:
+            staged.remove_course(course_id)
+        self._commit_courses(staged)
+
+    def _on_course_added(self, course, dialog=None):
+        validate_course(course)
+        conflicts = find_conflicts(course, self.manager.get_all())
+        if not self._confirm_conflicts(format_conflict_message(course, conflicts), dialog):
+            return False
+        staged = self.manager.copy()
+        if staged.get_course(course.id) is not None:
+            staged.courses = [course if current.id == course.id else current
+                              for current in staged.get_all()]
+        else:
+            staged.add_course(replace(course))
+        return self._commit_courses(staged)
+
+    def _confirm_conflicts(self, details, parent=None):
+        if not details:
+            return True
+        lines = details.splitlines()
+        summary = "\n".join(lines[:8])
+        if len(lines) > 8:
+            summary += f"\n另有 {len(lines) - 8} 项冲突。"
+        return messagebox.askyesno(
+            "上课时间冲突", summary + "\n\n仍要继续吗？", parent=parent or self.root
+        )
+
+    def _commit_courses(self, staged):
+        if not self._save_courses(manager=staged):
+            return False
+        self.manager = staged
+        self.course_list.manager = staged
         self.course_list.refresh()
         self.refresh_schedule()
         self._update_reminder_state()
-        self._save_courses()
-        messagebox.showinfo("提示", f"已添加课程：{course.course_name}")
+        return True
 
-    def _save_courses(self, show_message: bool = False) -> bool:
-        """将当前课程列表持久化到用户数据目录。
-
-        Args:
-            show_message: 是否弹出保存结果提示。
-
-        Returns:
-            bool — 保存是否成功。
-        """
-        try:
-            save_to_json(self.manager.get_all(), DEFAULT_JSON_PATH)
-            if show_message:
-                messagebox.showinfo(
-                    "保存成功",
-                    f"课表已成功保存！\n\n保存位置：\n{DEFAULT_JSON_PATH}",
-                )
-            return True
-        except Exception as e:
+    def _save_courses(self, show_message=False, *, manager=None):
+        if self._load_error:
             messagebox.showerror(
-                "保存失败",
-                f"课表保存失败！\n\n异常信息：{e}\n\n尝试保存位置：\n{DEFAULT_JSON_PATH}",
+                "无法保存课表",
+                f"原课表文件读取失败，已保留原文件。请先备份并修复该文件，再重启程序。\n\n{self._load_error}",
+                parent=self.root,
             )
             return False
-
+        try:
+            save_to_json((manager or self.manager).get_all(), DEFAULT_JSON_PATH)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("保存课表失败", str(error), parent=self.root)
+            return False
+        if show_message:
+            messagebox.showinfo("保存成功", f"已保存到 {DEFAULT_JSON_PATH}", parent=self.root)
+        return True
 
     def refresh_schedule(self):
         """刷新课表显示。"""
         week = self._get_selected_week()
         courses = self.manager.get_courses_for_week(week)
         schedule = generate_schedule(courses, week)
-        # 今日高亮：仅当所选周就是当前周时
-        actual_week = get_current_week(self.term_start)
-        today = get_current_weekday() if week == actual_week else None
-        self.table_frame.update_table(schedule, today=today)
-        self._update_week_date_label()
-        status = f"第 {week} 周 | {len(courses)} 门课程"
-        self.root.title(f"课程课表生成器 - {status}")
+        has_term = self.term_start is not None
+        date = datetime.date.today()
+        start, end = get_week_date_range(week, self.term_start) if has_term else (None, None)
+        today = date.weekday() if has_term and max(start, self.term_start) <= date <= end else None
+        self.table_frame.update_table(schedule, start, today=today, week=week, period_times=self.period_times)
+        self.week_heading.configure(text=f"第 {week} 周")
+        self.current_week_button.configure(text="回到本周" if has_term else "设置开学日期")
+        if not has_term:
+            self.week_date_label.configure(text="设置学期起始日期后可显示日期并启用提醒")
+            return
+        first_date = f"{start.year}年{start.month}月{start.day}日"
+        last_date = f"{end.month}月{end.day}日"
+        if start.year != end.year:
+            last_date = f"{end.year}年{last_date}"
+        summary = f"{len(courses)} 门课程" if courses else "本周没有课程"
+        self.week_date_label.configure(text=f"{first_date} – {last_date}   ·   {summary}")
 
     def _on_week_changed(self, *_args):
-        """周数变量改变时自动刷新课表。"""
         self.refresh_schedule()
 
+    def _last_calendar_week(self):
+        if self.term_start is None:
+            return 999999
+        first, _ = get_week_date_range(1, self.term_start)
+        return ((datetime.date.max - first).days - 6) // 7 + 1
+
+    def _valid_week(self, value):
+        return not value or (
+            len(value) <= 6 and value.isascii() and value.isdecimal()
+            and 1 <= int(value) <= self._last_calendar_week()
+        )
+
     def _get_selected_week(self) -> int:
-        """安全读取当前选中的周数（输入可能为空/非法）。"""
         try:
-            return int(self.current_week.get())
+            return min(max(1, self.current_week.get()), self._last_calendar_week())
         except (tk.TclError, ValueError):
             return 1
 
+    def _step_week(self, offset):
+        week = min(max(1, self._get_selected_week() + offset), self._last_calendar_week())
+        self.current_week.set(week)
+
     def _set_to_actual_week(self):
-        """将周数设为按起始日期计算的当前周。"""
-        self.current_week.set(get_current_week(self.term_start))
+        actual = get_current_week(self.term_start) if self.term_start else 1
+        self.week_spinbox.configure(to=min(max(60, actual), self._last_calendar_week()))
+        self.current_week.set(actual)
 
-    def _set_current_week(self):
-        """将周数设为当前校历周（trace 会自动刷新课表）。"""
-        self._set_to_actual_week()
-
-    def _update_week_date_label(self):
-        """刷新工具栏上“第X周: 起始日期~结束日期”标签。"""
-        week = self._get_selected_week()
-        start, end = get_week_date_range(week, self.term_start)
-        self.week_date_label.config(
-            text=(
-                f"第{week}周: {start.month:02d}月{start.day:02d}日 ~ "
-                f"{end.month:02d}月{end.day:02d}日"
-            )
-        )
-
-    def _load_term_start(self) -> datetime.date:
-        """从配置加载学期起始日期，失败时使用默认值。"""
-        cfg = load_config()
-        d = parse_date_str(cfg.get("term_start", ""))
-        return d if d is not None else DEFAULT_TERM_START
-
-    def _apply_term_start(self):
-        """读取工具栏输入的起始日期，解析并保存，然后跳到当前周。"""
-        raw = self.term_start_str.get()
-        d = parse_date_str(raw)
-        if d is None:
-            messagebox.showerror(
-                "日期错误",
-                "起始日期格式不正确。\n请使用 YYYY-MM-DD，例如：2024-02-26",
-            )
-            self.term_start_str.set(self.term_start.isoformat())  # 还原
-            return
-        self.term_start = d
-        self.term_start_str.set(d.isoformat())
-        save_config({"term_start": d.isoformat()})
-        new_week = get_current_week(d)
-        self.current_week.set(new_week)  # trace 自动刷新课表与日期标签
-        messagebox.showinfo(
-            "已设置",
-            f"学期起始日期已设置为：{d.isoformat()}\n"
-            f"今天是第 {new_week} 周（{new_week} 周: "
-            f"{get_week_date_range(new_week, d)[0].isoformat()} 起）。",
-        )
+    @staticmethod
+    def _parse_term_start(value):
+        date = parse_date_str(value) if isinstance(value, str) else None
+        if date is not None:
+            try:
+                get_week_date_range(1, date)
+            except OverflowError:
+                return None
+        return date
 
     def _import_json(self):
-        """从 JSON 文件导入课程。"""
-        path = filedialog.askopenfilename(
-            title="选择 JSON 文件",
-            filetypes=[("JSON 文件", "*.json")],
-        )
-        if not path:
-            return
-        try:
-            courses = load_from_json(path)
-            for c in courses:
-                self.manager.add_course(c)
-            self.course_list.refresh()
-            self.refresh_schedule()
-            self._update_reminder_state()
-            self._save_courses()
-            messagebox.showinfo("导入成功", f"已导入 {len(courses)} 门课程")
-        except Exception as e:
-            messagebox.showerror("导入失败", str(e))
+        self._import_file("JSON", load_from_json)
 
     def _import_csv(self):
-        """从 CSV 文件导入课程。"""
+        self._import_file("CSV", load_from_csv)
+
+    def _import_file(self, extension, load):
         path = filedialog.askopenfilename(
-            title="选择 CSV 文件",
-            filetypes=[("CSV 文件", "*.csv")],
+            title=f"选择 {extension} 文件", filetypes=[(f"{extension} 文件", f"*.{extension.lower()}")],
+            parent=self.root,
         )
         if not path:
             return
         try:
-            courses = load_from_csv(path)
-            for c in courses:
-                self.manager.add_course(c)
-            self.course_list.refresh()
-            self.refresh_schedule()
-            self._update_reminder_state()
-            self._save_courses()
-            messagebox.showinfo("导入成功", f"已导入 {len(courses)} 门课程")
-        except Exception as e:
-            messagebox.showerror("导入失败", str(e))
+            courses = load(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("导入失败", str(error), parent=self.root)
+            return
+        staged = self.manager.copy()
+        existing = self.manager.get_all()
+        keys = {self._import_key(course) for course in existing}
+        imported = 0
+        details = []
+        for course in courses:
+            key = self._import_key(course)
+            if key in keys:
+                continue
+            keys.add(key)
+            new_course = replace(course, id=0)
+            details.append(format_conflict_message(new_course, find_conflicts(new_course, staged.get_all())))
+            staged.add_course(new_course)
+            imported += 1
+        if imported:
+            message = "\n".join(detail for detail in details if detail)
+            if not self._confirm_conflicts(message) or not self._commit_courses(staged):
+                return
+        messagebox.showinfo(
+            "导入完成", f"已导入 {imported} 门课程，跳过 {len(courses) - imported} 门重复课程。",
+            parent=self.root,
+        )
+
+    @staticmethod
+    def _import_key(course):
+        sessions = frozenset(
+            (tuple(sorted(set(session.weeks))), tuple(sorted(set(session.periods))),
+             session.classroom, session.teacher or course.teacher)
+            for session in course.arrangements()
+        )
+        return course.course_name, course.teacher, course.credits, course.nature, sessions
 
     def _export_json(self):
         """导出课程到 JSON 文件。"""
@@ -843,85 +786,60 @@ class MainApp:
             messagebox.showerror("导出失败", str(e))
 
     def _clear_all(self):
-        """清空所有课程。"""
-        if messagebox.askyesno("确认", "确定要清空所有课程吗？"):
-            self.manager.clear()
-            self.course_list.refresh()
-            self.refresh_schedule()
-            self._update_reminder_state()
-            self._save_courses()
+        if messagebox.askyesno("确认", "确定要清空所有课程吗？", parent=self.root):
+            self._delete_courses({course.id for course in self.manager.get_all()})
 
     def _show_week_courses(self):
-        """显示当前选中周的所有课程。"""
         week = self._get_selected_week()
         courses = self.manager.get_courses_for_week(week)
-        if not courses:
-            messagebox.showinfo("提示", f"第 {week} 周没有课程")
-            return
-        lines = []
-        for c in courses:
-            lines.append(
-                f"  {c.course_name} | {c.teacher} | "
-                f"{format_week_range(c.weeks)} | {format_periods(c.periods)} | "
-                f"{c.classroom}"
-            )
-        messagebox.showinfo(
-            f"第 {week} 周课程",
-            "\n".join(lines),
-        )
+        lines = [f"{course.course_name}：{'; '.join(self._describe_arrangements(course, week))}"
+                 for course in courses]
+        messagebox.showinfo(f"第 {week} 周课程", "\n".join(lines) or "本周没有课程", parent=self.root)
 
     def _load_default_data(self):
-        """加载课表数据。
-
-        打包后首次运行会把默认课表复制到用户数据目录，
-        之后都从用户数据目录读取（程序移动到任何位置都不影响）。
-        """
-        ensure_user_data()
-        if os.path.exists(DEFAULT_JSON_PATH):
-            try:
-                courses = load_from_json(DEFAULT_JSON_PATH)
-                for c in courses:
-                    self.manager.add_course(c)
-                self.course_list.refresh()
-            except Exception as e:
-                messagebox.showerror("加载失败", f"读取课表数据失败：\n{e}")
-
-    def _toggle_reminder(self):
-        """切换提醒开关。"""
-        self._update_reminder_state()
+        try:
+            ensure_user_data()
+            for course in load_from_json(DEFAULT_JSON_PATH):
+                self.manager.add_course(course)
+            self.course_list.refresh()
+        except (OSError, ValueError) as error:
+            self._load_error = error
+            messagebox.showerror("读取课表失败", str(error), parent=self.root)
 
     def _update_reminder_state(self):
-        """更新提醒调度器状态。"""
-        if self._reminder_scheduler:
-            self._reminder_scheduler.stop()
-            self._reminder_scheduler = None
+        if self._reminder_job is not None:
+            self.root.after_cancel(self._reminder_job)
+            self._reminder_job = None
+        if self.term_start and self.reminder_enabled:
+            self._reminder_job = self.root.after(100, self._poll_reminders)
 
-        if self.reminder_enabled.get():
-            self._reminder_scheduler = ReminderScheduler(
-                courses=self.manager.get_all(),
-                current_week_func=self._get_reminder_week,
-                callback=self._show_reminder,
-                interval=60,
-                reminder_minutes=self.reminder_minutes.get(),
-            )
-            self._reminder_scheduler.start()
-
-    def _get_reminder_week(self) -> int:
-        """获取用于提醒的周数（使用用户选定的周数）。"""
-        return self._get_selected_week()
-
-    def _show_reminder(self, course: Course):
-        """显示课前提醒弹窗。"""
-        self.root.after(0, lambda: messagebox.showinfo(
-            "课前提醒",
-            f"距离上课还有 {self.reminder_minutes.get()} 分钟！\n\n"
-            f"  课程：{course.course_name}\n"
-            f"  教师：{course.teacher}\n"
-            f"  教室：{course.classroom}\n"
-            f"  节次：{format_periods(course.periods)}\n"
-            f"  周数：{format_week_range(course.weeks)}",
-        ))
-
+    def _poll_reminders(self):
+        self._reminder_job = None
+        now = datetime.datetime.now()
+        upcoming = upcoming_classes(
+            self.manager.get_all(), self.term_start, now, self.period_times, self.reminder_minutes
+        )
+        recent = now.date().isoformat()
+        self._notified = {key for key in self._notified if key[:10] >= recent}
+        lines = []
+        for occurrence in upcoming:
+            key = f"{occurrence.start.isoformat()}:{occurrence.course.id}:{occurrence.course.course_name}"
+            if key in self._notified:
+                continue
+            self._notified.add(key)
+            minutes = max(0, math.ceil((occurrence.start - now).total_seconds() / 60))
+            starts = f"{occurrence.start:%H:%M}"
+            when = f"{minutes} 分钟后（{starts}）" if minutes else f"现在（{starts}）"
+            location = " · ".join(filter(None, (occurrence.classroom, occurrence.teacher)))
+            lines.append(f"{when}  {occurrence.course.course_name}" + (f"\n{location}" if location else ""))
+        if lines:
+            try:
+                save_config({"reminder_history": sorted(self._notified)})
+            except (OSError, ValueError):
+                pass
+            messagebox.showinfo("课前提醒", "\n\n".join(lines), parent=self.root)
+        if self._reminder_job is None and self.term_start and self.reminder_enabled:
+            self._reminder_job = self.root.after(30000, self._poll_reminders)
 
 
 # ---------------------------------------------------------------------------
@@ -931,8 +849,7 @@ class MainApp:
 def main():
     """程序入口函数。"""
     root = tk.Tk()
-    root.option_add("*Font", ("微软雅黑", 10))
-    app = MainApp(root)
+    MainApp(root)
     root.mainloop()
 
 

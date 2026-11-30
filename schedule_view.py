@@ -1,0 +1,276 @@
+"""Scrollable weekly timetable with pinned date and period headings."""
+
+import datetime
+import tkinter as tk
+from tkinter import ttk
+from zlib import crc32
+
+from logic import NUM_PERIODS, PERIOD_TIMES, WEEKDAY_NAMES_CN
+from ui_style import (
+    ACCENT, ACCENT_LIGHT, COURSE_COLORS, INK, LINE, MUTED, SUBTLE, SURFACE,
+    TODAY, rounded_rect,
+)
+
+
+class ScheduleTableFrame(ttk.Frame):
+    def __init__(self, parent, appearance, on_course):
+        super().__init__(parent, style="Surface.TFrame")
+        self.appearance = appearance
+        self.on_course = on_course
+        self.days = [[] for _ in WEEKDAY_NAMES_CN]
+        self.week_start = None
+        self.period_times = PERIOD_TIMES
+        self.today = None
+        self._pending_draw = None
+        self._cards = {}
+        p = appearance.px
+        self.header_height = appearance.bold.metrics("linespace") + appearance.small.metrics("linespace") + p(18)
+        self.period_width = max(p(78), appearance.small.measure("20:45–21:30") + p(14))
+
+        corner = tk.Canvas(self, width=self.period_width, height=self.header_height,
+                           background=SUBTLE, highlightthickness=0)
+        self.header = tk.Canvas(self, width=1, height=self.header_height,
+                                background=SUBTLE, highlightthickness=0)
+        self.periods = tk.Canvas(self, width=self.period_width, height=1,
+                                 background=SUBTLE, highlightthickness=0)
+        self.body = tk.Canvas(self, width=1, height=1, background=SURFACE,
+                              highlightthickness=0, takefocus=True)
+        corner.grid(row=0, column=0, sticky="nsew")
+        self.header.grid(row=0, column=1, sticky="nsew")
+        self.periods.grid(row=1, column=0, sticky="nsew")
+        self.body.grid(row=1, column=1, sticky="nsew")
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        corner.create_text(self.period_width / 2, self.header_height / 2, text="节次",
+                           fill=MUTED, font=appearance.bold)
+        corner.create_line(0, self.header_height - 1, self.period_width,
+                           self.header_height - 1, fill=LINE)
+        corner.create_line(self.period_width - 1, 0, self.period_width - 1,
+                           self.header_height, fill=LINE)
+
+        xbar = ttk.Scrollbar(self, orient="horizontal", command=self.body.xview)
+        ybar = ttk.Scrollbar(self, orient="vertical", command=self.body.yview)
+        xbar.grid(row=2, column=1, sticky="ew")
+        ybar.grid(row=1, column=2, sticky="ns")
+        self.body.configure(
+            xscrollcommand=lambda first, last: self._sync_scroll(self.header.xview_moveto, xbar, first, last),
+            yscrollcommand=lambda first, last: self._sync_scroll(self.periods.yview_moveto, ybar, first, last),
+        )
+        self.body.bind("<Configure>", self._queue_draw)
+        self.bind("<Destroy>", self._cancel_draw)
+        self.body.bind("<ButtonRelease-1>", self._open_card)
+        self.body.bind("<Motion>", self._hover)
+        for canvas in (self.body, self.header, self.periods):
+            for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                canvas.bind(event, self._scroll_wheel)
+        self.body.bind("<Up>", lambda _: self.body.yview_scroll(-1, "units"))
+        self.body.bind("<Down>", lambda _: self.body.yview_scroll(1, "units"))
+        self.body.bind("<Left>", lambda _: self.body.xview_scroll(-1, "units"))
+        self.body.bind("<Right>", lambda _: self.body.xview_scroll(1, "units"))
+
+    def update_table(self, schedule, week_start, today=None, *, week=None, period_times=None):
+        self.week_start = week_start
+        self.today = today
+        self.period_times = PERIOD_TIMES if period_times is None else period_times
+        for day in range(7):
+            courses = {id(course): course for cell in schedule[day].values() for course in cell}
+            slots = {
+                (id(course), start, end, room): (start, end, course, room)
+                for course in courses.values()
+                for weekday, start, end, room, _ in course.slots(week)
+                if weekday == day
+            }
+            self.days[day] = self._layout_day(slots.values())
+        self._queue_draw()
+
+    @staticmethod
+    def _layout_day(slots):
+        """Give simultaneous courses separate columns within each group."""
+        groups = []
+        lanes = []
+        cards = []
+        for start, end, course, room in sorted(
+            slots, key=lambda slot: (slot[0], slot[1], slot[2].id)
+        ):
+            if lanes and start > max(lanes):
+                groups.append((len(lanes), cards))
+                lanes, cards = [], []
+            lane = next((index for index, occupied_until in enumerate(lanes)
+                         if occupied_until < start), len(lanes))
+            if lane == len(lanes):
+                lanes.append(end)
+            else:
+                lanes[lane] = end
+            cards.append((lane, max(1, start), min(NUM_PERIODS, end), course, room))
+        if cards:
+            groups.append((len(lanes), cards))
+        return groups
+
+    def _queue_draw(self, _event=None):
+        if self._pending_draw is None:
+            self._pending_draw = self.after_idle(self._draw)
+
+    def _cancel_draw(self, _event):
+        if self._pending_draw is not None:
+            self.after_cancel(self._pending_draw)
+            self._pending_draw = None
+
+    def _draw(self):
+        self._pending_draw = None
+        p = self.appearance.px
+        widths = [max(p(104), max((lanes for lanes, _ in groups), default=1) * p(72))
+                  for groups in self.days]
+        width = max(self.body.winfo_width(), sum(widths))
+        extra = width - sum(widths)
+        row_height = max(
+            p(47), self.appearance.card.metrics("linespace") +
+            self.appearance.small.metrics("linespace") + p(9),
+            min(p(76), self.body.winfo_height() // NUM_PERIODS),
+        )
+        height = row_height * NUM_PERIODS
+        for canvas in (self.header, self.periods, self.body):
+            canvas.delete("all")
+        self._cards.clear()
+        self.body.configure(scrollregion=(0, 0, width, height),
+                            xscrollincrement=p(16), yscrollincrement=p(16))
+        self.header.configure(scrollregion=(0, 0, width, self.header_height),
+                              xscrollincrement=p(16))
+        self.periods.configure(scrollregion=(0, 0, self.period_width, height),
+                               yscrollincrement=p(16))
+        self.header.xview_moveto(self.body.xview()[0])
+        self.periods.yview_moveto(self.body.yview()[0])
+
+        columns = []
+        left = 0
+        for day, minimum in enumerate(widths):
+            day_width = minimum + extra * (day + 1) // 7 - extra * day // 7
+            right = left + day_width
+            columns.append((left, day_width))
+            self._draw_day_heading(day, left, right)
+            fill = TODAY if day == self.today else SUBTLE if day >= 5 else SURFACE
+            self.body.create_rectangle(left, 0, right, height, fill=fill, outline="")
+            self.body.create_line(right - 1, 0, right - 1, height, fill=LINE)
+            left = right
+
+        for period in range(1, NUM_PERIODS + 1):
+            bottom = period * row_height
+            self.body.create_line(0, bottom - 1, width, bottom - 1, fill=LINE)
+            self._draw_period(period, bottom - row_height, bottom)
+
+        for (left, day_width), groups in zip(columns, self.days):
+            for lanes, cards in groups:
+                for lane, start, end, course, room in cards:
+                    self._draw_card(course, room, left + day_width * lane / lanes,
+                                    left + day_width * (lane + 1) / lanes,
+                                    (start - 1) * row_height, end * row_height)
+
+    def _draw_day_heading(self, day, left, right):
+        a = self.appearance
+        middle = (left + right) / 2
+        selected = day == self.today
+        if selected:
+            self.header.create_rectangle(left, 0, right, self.header_height,
+                                         fill=ACCENT_LIGHT, outline="")
+        date = self.week_start + datetime.timedelta(days=day) if self.week_start else None
+        self.header.create_text(middle, self.header_height * (.34 if date else .5), text=WEEKDAY_NAMES_CN[day],
+                                fill=ACCENT if selected else INK, font=a.bold)
+        if date:
+            self.header.create_text(middle, self.header_height * .73, text=f"{date.month:02d}.{date.day:02d}",
+                                    fill=ACCENT if selected else MUTED, font=a.small)
+        self.header.create_line(right - 1, 0, right - 1, self.header_height, fill=LINE)
+        self.header.create_line(left, self.header_height - 1, right, self.header_height - 1, fill=LINE)
+        if selected:
+            self.header.create_line(left, self.header_height - 1, right, self.header_height - 1,
+                                    fill=ACCENT, width=a.px(2))
+
+    def _draw_period(self, period, top, bottom):
+        a = self.appearance
+        middle = self.period_width / 2
+        start, end = self.period_times[period]
+        self.periods.create_text(middle, top + (bottom - top) * .34,
+                                 text=f"{period:02d}", fill=INK, font=a.bold)
+        self.periods.create_text(middle, top + (bottom - top) * .72,
+                                 text=f"{start}–{end}", fill=MUTED, font=a.small)
+        self.periods.create_line(0, bottom - 1, self.period_width, bottom - 1, fill=LINE)
+        self.periods.create_line(self.period_width - 1, top, self.period_width - 1, bottom, fill=LINE)
+
+    def _draw_card(self, course, classroom, left, right, top, bottom):
+        a = self.appearance
+        p = a.px
+        left, right = left + p(4), right - p(5)
+        top, bottom = top + p(3), bottom - p(4)
+        tag = f"card{len(self._cards)}"
+        self._cards[tag] = course
+        color = crc32(course.course_name.encode("utf-8")) % len(COURSE_COLORS)
+        bg, stripe, fg = COURSE_COLORS[color]
+        rounded_rect(self.body, left, top, right, bottom, p(8), fill=bg, tags=tag)
+        rounded_rect(self.body, left + p(4), top + p(7), left + p(7), bottom - p(7),
+                     p(2), fill=stripe, tags=tag)
+
+        title_width = right - left - p(20)
+        room = self._fit_text(" ".join(classroom.split()), a.small, title_width)
+        title_y = top + p(4)
+        title = " ".join(course.course_name.split())
+        lines = [self._fit_text(title, a.card, title_width)]
+        two_lines_height = a.card.metrics("linespace") * 2
+        if room:
+            two_lines_height += a.small.metrics("linespace")
+        if lines[0] != title and bottom - top >= two_lines_height + p(8):
+            first = lines[0][:-1]
+            if first:
+                lines = [first, self._fit_text(title[len(first):].lstrip(), a.card, title_width)]
+        for line in lines:
+            self.body.create_text(left + p(13), title_y, text=line, fill=fg,
+                                  font=a.card, anchor="nw", tags=tag)
+            title_y += a.card.metrics("linespace")
+        if room:
+            self.body.create_text(left + p(13), title_y, text=room, fill=fg,
+                                  font=a.small, anchor="nw", tags=tag)
+
+    @staticmethod
+    def _fit_text(text, font, width):
+        if font.measure(text) <= width:
+            return text
+        shortened = ""
+        for character in text:
+            if font.measure(shortened + character + "…") > width:
+                break
+            shortened += character
+        return shortened + "…"
+
+    @staticmethod
+    def _sync_scroll(move, bar, first, last):
+        bar.set(first, last)
+        move(first)
+        full_view = float(first) == 0 and float(last) == 1
+        if full_view and bar.winfo_manager():
+            bar.grid_remove()
+        elif not full_view and not bar.winfo_manager():
+            bar.grid()
+
+    def _scroll_wheel(self, event):
+        if event.num in (4, 5):
+            steps = -3 if event.num == 4 else 3
+        elif event.delta:
+            steps = -int(event.delta / 120) * 3 if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+        else:
+            return
+        scroll = self.body.xview_scroll if event.state & 1 else self.body.yview_scroll
+        scroll(steps, "units")
+        return "break"
+
+    def _current_course(self):
+        for tag in self.body.gettags("current"):
+            if tag in self._cards:
+                return self._cards[tag]
+        return None
+
+    def _hover(self, _event):
+        self.body.configure(cursor="hand2" if self._current_course() else "")
+
+    def _open_card(self, _event):
+        self.body.focus_set()
+        course = self._current_course()
+        if course is not None:
+            self.on_course(course)
