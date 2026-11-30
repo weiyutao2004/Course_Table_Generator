@@ -18,8 +18,9 @@ import datetime
 import io
 import math
 import os
+import re
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, font, messagebox
 from dataclasses import replace
 
 from logic import (
@@ -52,7 +53,10 @@ from storage import (
 )
 
 from schedule_view import ScheduleTableFrame
-from ui_style import ACCENT, BG, INK, LINE, SUBTLE, SURFACE, Appearance, rounded_rect
+from ui_style import (
+    ACCENT, BG, DEFAULT_FONT_SIZE, INK, LINE, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    SUBTLE, SURFACE, Appearance, rounded_rect,
+)
 
 
 class CourseInputFrame(ttk.Frame):
@@ -154,11 +158,24 @@ class CourseInputFrame(ttk.Frame):
 class CourseListFrame(ttk.Frame):
     """课程列表组件，支持查看和删除。"""
 
+    HEADINGS = (
+        ("name", "课程名", 175),
+        ("teacher", "教师", 82),
+        ("credits", "学分", 56),
+        ("weeks", "周数", 76),
+        ("periods", "节次", 146),
+        ("nature", "课程性质", 90),
+        ("classroom", "教室", 95),
+    )
+
     def __init__(self, parent, appearance, manager, on_delete, on_course):
         super().__init__(parent)
+        self.appearance = appearance
         self.manager = manager
         self.on_delete = on_delete
         self.on_course = on_course
+        self._sort_column = None
+        self._sort_descending = False
         p = appearance.px
 
         header = ttk.Frame(self)
@@ -172,21 +189,12 @@ class CourseListFrame(ttk.Frame):
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(0, weight=1)
-        headings = (
-            ("name", "课程名", 175),
-            ("teacher", "教师", 82),
-            ("credits", "学分", 56),
-            ("weeks", "周数", 76),
-            ("periods", "节次", 146),
-            ("nature", "课程性质", 90),
-            ("classroom", "教室", 95),
-        )
-        self.tree = ttk.Treeview(panel, columns=[key for key, _, _ in headings],
+        self.tree = ttk.Treeview(panel, columns=[key for key, _, _ in self.HEADINGS],
                                  show="headings")
-        for key, title, width in headings:
-            self.tree.heading(key, text=title)
-            self.tree.column(key, width=p(width), minwidth=p(width), stretch=True,
-                             anchor="center" if key == "credits" else "w")
+        for key, title, _ in self.HEADINGS:
+            self.tree.heading(key, text=title, command=lambda column=key: self._sort_by(column))
+            self.tree.column(key, anchor="center" if key == "credits" else "w")
+        self.resize_fonts()
         self.tree.tag_configure("alternate", background=SUBTLE)
         self.tree.grid(row=0, column=0, sticky="nsew")
         ybar = ttk.Scrollbar(panel, orient="vertical", command=self.tree.yview)
@@ -198,7 +206,38 @@ class CourseListFrame(ttk.Frame):
         self.tree.bind("<Double-1>", self._open_selected)
         self.tree.bind("<Return>", self._open_selected)
 
-    def _change_selection(self, _event):
+    def resize_fonts(self):
+        for key, _, width in self.HEADINGS:
+            minimum = self.appearance.text_px(width)
+            self.tree.column(key, width=minimum, minwidth=minimum)
+
+    def _sort_by(self, column):
+        self._sort_descending = self._sort_column == column and not self._sort_descending
+        self._sort_column = column
+        for key, title, _ in self.HEADINGS:
+            arrow = (" ▼" if self._sort_descending else " ▲") if key == column else ""
+            self.tree.heading(key, text=title + arrow)
+        self.refresh()
+        self.tree.yview_moveto(0)
+
+    def _sort_key(self, course):
+        column = self._sort_column
+        if column == "credits":
+            return course.credits
+        if column == "weeks":
+            return tuple(sorted({week for session in course.arrangements() for week in session.weeks}))
+        if column == "periods":
+            return tuple(sorted({slot for session in course.arrangements() for slot in session.periods}))
+        if column == "classroom":
+            value = "、".join(dict.fromkeys(room for _, _, _, room, _ in course.slots() if room))
+        else:
+            value = getattr(course, "course_name" if column == "name" else column)
+        parts = re.split(r"([0-9]+)", value.casefold())
+        numbers = (digits.lstrip("0") for digits in parts[1::2])
+        parts[1::2] = [(len(digits), digits) for digits in numbers]
+        return parts
+
+    def _change_selection(self, _event=None):
         self.delete_button.state(["!disabled"] if self.tree.selection() else ["disabled"])
 
     def _open_selected(self, event):
@@ -210,9 +249,14 @@ class CourseListFrame(ttk.Frame):
 
     def refresh(self):
         """刷新课程列表显示。"""
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        for index, course in enumerate(self.manager.get_all()):
+        selection = self.tree.selection()
+        focus = self.tree.focus()
+        left, top = self.tree.xview()[0], self.tree.yview()[0]
+        self.tree.delete(*self.tree.get_children())
+        courses = self.manager.get_all()
+        if self._sort_column is not None:
+            courses.sort(key=self._sort_key, reverse=self._sort_descending)
+        for index, course in enumerate(courses):
             sessions = course.arrangements()
             weeks = sorted({week for session in sessions for week in session.weeks})
             rooms = dict.fromkeys(room for _, _, _, room, _ in course.slots() if room)
@@ -222,6 +266,12 @@ class CourseListFrame(ttk.Frame):
                 values=(course.course_name, course.teacher, str(course.credits),
                         format_week_range(weeks), schedule, course.nature, "、".join(rooms)),
             )
+        self.tree.selection_set([item for item in selection if self.tree.exists(item)])
+        if focus and self.tree.exists(focus):
+            self.tree.focus(focus)
+        self.tree.xview_moveto(left)
+        self.tree.yview_moveto(top)
+        self._change_selection()
 
     def _delete_selected(self):
         """删除选中的课程。"""
@@ -239,13 +289,13 @@ class MainApp:
         self.root = root
         self.root.title("课程课表生成器")
         self.root.configure(background=BG)
-        self.appearance = Appearance(root)
+        config = load_config()
+        self.appearance = Appearance(root, config.get("font_size", DEFAULT_FONT_SIZE))
         self._set_initial_geometry()
 
         # 数据模型
         self.manager = CourseManager()
         self.current_week = tk.IntVar(value=1)
-        config = load_config()
         self.reminder_enabled = config.get("reminder_enabled") is True
         minutes = config.get("reminder_minutes")
         self.reminder_minutes = minutes if type(minutes) is int and 1 <= minutes <= 120 else 30
@@ -328,21 +378,28 @@ class MainApp:
         menu.add_command(label="显示本周课程", command=self._show_week_courses)
         menu.add_command(label="学期与提醒设置…", command=self._open_settings)
         menu.add_command(label="作息时间表…", command=self._open_period_times)
+        menu.add_command(label="界面字号…", command=self._open_font_settings)
         menu.add_separator()
         menu.add_command(label="清空全部课程", command=self._clear_all)
         ttk.Button(actions, text="＋ 添加课程", style="Primary.TButton",
                    command=self._open_add_course).pack(side="left")
         tk.Frame(self.root, background=LINE, height=p(1)).pack(fill="x")
 
-        def resize_header(event):
-            compact = event.width < (
+        def resize_header(_event=None):
+            width = bar.winfo_width()
+            stacked = width < brand.winfo_reqwidth() + actions.winfo_reqwidth() + p(42)
+            compact = width < (
                 brand.winfo_reqwidth() + navigation.winfo_reqwidth() +
                 actions.winfo_reqwidth() + p(70)
             )
-            navigation.grid(row=int(compact), column=0 if compact else 1,
+            actions.grid(row=int(stacked), column=0 if stacked else 2,
+                         columnspan=3 if stacked else 1,
+                         pady=(p(5), 0) if stacked else 0)
+            navigation.grid(row=int(compact) + int(stacked), column=0 if compact else 1,
                             columnspan=3 if compact else 1, sticky="w" if compact else "",
                             pady=(p(5), 0) if compact else 0)
-        bar.bind("<Configure>", resize_header)
+        for widget in (bar, brand, actions):
+            widget.bind("<Configure>", resize_header)
 
     def _build_content(self):
         p = self.appearance.px
@@ -373,16 +430,17 @@ class MainApp:
         )
         self.current_week_button.pack(side="left", padx=(p(8), 0))
 
-        def resize_toolbar(event):
-            width = event.width
+        def resize_toolbar(_event=None):
+            width = toolbar.winfo_width()
             controls_width = controls.winfo_reqwidth()
-            if width < controls_width + p(135):
+            if width < controls_width + self.week_heading.winfo_reqwidth() + p(12):
                 controls.grid(row=2, column=0, rowspan=1, sticky="w", pady=(p(6), 0))
             elif width < controls_width + self.week_date_label.winfo_reqwidth() + p(20):
                 controls.grid(row=0, column=1, rowspan=1, sticky="e", pady=0)
             else:
                 controls.grid(row=0, column=1, rowspan=2, sticky="se", pady=0)
-        toolbar.bind("<Configure>", resize_toolbar)
+        for widget in (toolbar, controls, self.week_heading, self.week_date_label):
+            widget.bind("<Configure>", resize_toolbar)
 
         border = tk.Frame(self.schedule_page, background=LINE, padx=p(1), pady=p(1))
         border.grid(row=1, column=0, sticky="nsew")
@@ -427,6 +485,59 @@ class MainApp:
                                 lambda updated: self._on_course_added(updated, dialog), course)
         form.pack(fill="both", expand=True)
         self._place_dialog(dialog, form.name_entry)
+
+    def _open_font_settings(self):
+        p = self.appearance.px
+        dialog = self._open_dialog("界面字号")
+        panel = ttk.Frame(dialog, padding=p(18))
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="界面字号", style="Title.TLabel").pack(anchor="w")
+
+        field = ttk.Frame(panel)
+        field.pack(fill="x", pady=(p(12), p(8)))
+        ttk.Label(field, text=f"基础字号（{MIN_FONT_SIZE}–{MAX_FONT_SIZE} pt）").pack(side="left")
+        value = tk.StringVar(dialog, value=str(self.appearance.font_size))
+        entry = ttk.Spinbox(field, from_=MIN_FONT_SIZE, to=MAX_FONT_SIZE, width=4, textvariable=value)
+        entry.pack(side="right", padx=(p(10), 0))
+        sample = font.Font(root=dialog, font=self.appearance.body)
+        ttk.Label(panel, text="周三 · 数据结构", style="Surface.TLabel", font=sample,
+                  anchor="center", padding=p(8)).pack(fill="x")
+
+        def selected_size():
+            try:
+                size = int(value.get())
+            except ValueError:
+                return None
+            return size if MIN_FONT_SIZE <= size <= MAX_FONT_SIZE else None
+
+        def preview(*_args):
+            size = selected_size()
+            if size is not None:
+                sample.configure(size=size)
+
+        def save():
+            size = selected_size()
+            if size is None:
+                messagebox.showerror(
+                    "字号无效", f"请输入 {MIN_FONT_SIZE} 到 {MAX_FONT_SIZE} 之间的整数。", parent=dialog
+                )
+                return
+            if self._save_settings({"font_size": size}, dialog):
+                dialog.destroy()
+                self.appearance.set_font_size(size)
+                self.table_frame.resize_fonts()
+                self.course_list.resize_fonts()
+
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", pady=(p(12), 0))
+        ttk.Button(actions, text="恢复默认", command=lambda: value.set(str(DEFAULT_FONT_SIZE))).pack(
+            side="left", padx=(0, p(6))
+        )
+        ttk.Button(actions, text="保存字号", style="Primary.TButton", command=save).pack(side="right")
+        trace = value.trace_add("write", preview)
+        dialog.bind("<Destroy>", lambda event: value.trace_remove("write", trace) if event.widget is dialog else None)
+        entry.bind("<Return>", lambda _: save())
+        self._place_dialog(dialog, entry)
 
     def _open_settings(self):
         p = self.appearance.px

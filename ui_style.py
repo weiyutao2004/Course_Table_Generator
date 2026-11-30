@@ -1,8 +1,11 @@
 """Shared colors, typography and spacing for the Tkinter interface."""
 
-import tkinter as tk
 from tkinter import font, ttk
 
+
+DEFAULT_FONT_SIZE = 10
+MIN_FONT_SIZE = 8
+MAX_FONT_SIZE = 16
 
 BG = "#f4f5fa"
 SURFACE = "#ffffff"
@@ -26,7 +29,7 @@ COURSE_COLORS = (
 
 
 class Appearance:
-    def __init__(self, root):
+    def __init__(self, root, font_size=DEFAULT_FONT_SIZE):
         self.scale = root.winfo_fpixels("1i") / 96
         families = {family.casefold(): family for family in font.families(root)}
         system = root.tk.call("tk", "windowingsystem")
@@ -37,26 +40,43 @@ class Appearance:
         }[system]
         family = next(
             (families[name.casefold()] for name in preferred if name.casefold() in families),
-            font.nametofont("TkDefaultFont").actual("family"),
+            font.nametofont("TkDefaultFont", root=root).actual("family"),
         )
 
-        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
-            font.nametofont(name).configure(family=family, size=10)
+        self.body = font.nametofont("TkDefaultFont", root=root)
+        self.text = font.nametofont("TkTextFont", root=root)
+        self.menu = font.nametofont("TkMenuFont", root=root)
+        for system_font in (self.body, self.text, self.menu):
+            system_font.configure(family=family)
 
-        self.title = font.Font(root=root, family=family, size=21, weight="bold")
-        self.brand = font.Font(root=root, family=family, size=13, weight="bold")
-        self.body = font.nametofont("TkDefaultFont")
-        self.bold = font.Font(root=root, family=family, size=10, weight="bold")
-        self.small = font.Font(root=root, family=family, size=9)
-        self.card = font.Font(root=root, family=family, size=10, weight="bold")
-        self._configure_widgets(root)
+        self.title = font.Font(root=root, family=family, weight="bold")
+        self.brand = font.Font(root=root, family=family, weight="bold")
+        self.bold = font.Font(root=root, family=family, weight="bold")
+        self.small = font.Font(root=root, family=family)
+        self.card = self.bold
+        self.style = ttk.Style(root)
+        self._configure_widgets()
+        if type(font_size) is not int or not MIN_FONT_SIZE <= font_size <= MAX_FONT_SIZE:
+            font_size = DEFAULT_FONT_SIZE
+        self.set_font_size(font_size)
 
     def px(self, value):
         return max(1, round(value * self.scale))
 
-    def _configure_widgets(self, root):
+    def text_px(self, value):
+        return self.px(value * self.font_size / DEFAULT_FONT_SIZE)
+
+    def set_font_size(self, size):
+        self.font_size = size
+        for face, base in ((self.body, 10), (self.text, 10), (self.menu, 10),
+                           (self.bold, 10), (self.small, 9), (self.brand, 13), (self.title, 21)):
+            face.configure(size=round(base * size / DEFAULT_FONT_SIZE))
+        row_height = max(self.px(39), self.body.metrics("linespace") + self.px(12))
+        self.style.configure("Treeview", rowheight=row_height)
+
+    def _configure_widgets(self):
         p = self.px
-        style = ttk.Style(root)
+        style = self.style
         style.theme_use("clam")
         style.configure(".", background=BG, foreground=INK)
         style.configure("Surface.TFrame", background=SURFACE)
@@ -101,7 +121,6 @@ class Appearance:
                   background=[("selected", ACCENT_LIGHT), ("active", SUBTLE)],
                   foreground=[("selected", ACCENT)])
         style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE,
-                        rowheight=max(p(39), self.body.metrics("linespace") + p(12)),
                         bordercolor=LINE)
         style.configure("Treeview.Heading", background=SUBTLE, foreground=MUTED,
                         padding=p(8), font=self.bold, relief="flat")

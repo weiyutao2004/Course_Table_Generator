@@ -23,31 +23,19 @@ class ScheduleTableFrame(ttk.Frame):
         self.today = None
         self._pending_draw = None
         self._cards = {}
-        p = appearance.px
-        self.header_height = appearance.bold.metrics("linespace") + appearance.small.metrics("linespace") + p(18)
-        self.period_width = max(p(78), appearance.small.measure("20:45–21:30") + p(14))
-
-        corner = tk.Canvas(self, width=self.period_width, height=self.header_height,
-                           background=SUBTLE, highlightthickness=0)
-        self.header = tk.Canvas(self, width=1, height=self.header_height,
+        self.corner = tk.Canvas(self, background=SUBTLE, highlightthickness=0)
+        self.header = tk.Canvas(self, width=1,
                                 background=SUBTLE, highlightthickness=0)
-        self.periods = tk.Canvas(self, width=self.period_width, height=1,
+        self.periods = tk.Canvas(self, height=1,
                                  background=SUBTLE, highlightthickness=0)
         self.body = tk.Canvas(self, width=1, height=1, background=SURFACE,
                               highlightthickness=0, takefocus=True)
-        corner.grid(row=0, column=0, sticky="nsew")
+        self.corner.grid(row=0, column=0, sticky="nsew")
         self.header.grid(row=0, column=1, sticky="nsew")
         self.periods.grid(row=1, column=0, sticky="nsew")
         self.body.grid(row=1, column=1, sticky="nsew")
         self.columnconfigure(1, weight=1)
         self.rowconfigure(1, weight=1)
-
-        corner.create_text(self.period_width / 2, self.header_height / 2, text="节次",
-                           fill=MUTED, font=appearance.bold)
-        corner.create_line(0, self.header_height - 1, self.period_width,
-                           self.header_height - 1, fill=LINE)
-        corner.create_line(self.period_width - 1, 0, self.period_width - 1,
-                           self.header_height, fill=LINE)
 
         xbar = ttk.Scrollbar(self, orient="horizontal", command=self.body.xview)
         ybar = ttk.Scrollbar(self, orient="vertical", command=self.body.yview)
@@ -68,6 +56,23 @@ class ScheduleTableFrame(ttk.Frame):
         self.body.bind("<Down>", lambda _: self.body.yview_scroll(1, "units"))
         self.body.bind("<Left>", lambda _: self.body.xview_scroll(-1, "units"))
         self.body.bind("<Right>", lambda _: self.body.xview_scroll(1, "units"))
+        self.resize_fonts()
+
+    def resize_fonts(self):
+        a = self.appearance
+        self.header_height = a.bold.metrics("linespace") + a.small.metrics("linespace") + a.px(18)
+        self.period_width = max(a.text_px(78), a.small.measure("20:45–21:30") + a.px(14))
+        self.corner.configure(width=self.period_width, height=self.header_height)
+        self.header.configure(height=self.header_height)
+        self.periods.configure(width=self.period_width)
+        self.corner.delete("all")
+        self.corner.create_text(self.period_width / 2, self.header_height / 2, text="节次",
+                                fill=MUTED, font=a.bold)
+        self.corner.create_line(0, self.header_height - 1, self.period_width,
+                                self.header_height - 1, fill=LINE)
+        self.corner.create_line(self.period_width - 1, 0, self.period_width - 1,
+                                self.header_height, fill=LINE)
+        self._queue_draw()
 
     def update_table(self, schedule, week_start, today=None, *, week=None, period_times=None):
         self.week_start = week_start
@@ -118,14 +123,15 @@ class ScheduleTableFrame(ttk.Frame):
 
     def _draw(self):
         self._pending_draw = None
-        p = self.appearance.px
-        widths = [max(p(104), max((lanes for lanes, _ in groups), default=1) * p(72))
+        a = self.appearance
+        p = a.px
+        widths = [max(a.text_px(104), max((lanes for lanes, _ in groups), default=1) * a.text_px(72))
                   for groups in self.days]
         width = max(self.body.winfo_width(), sum(widths))
         extra = width - sum(widths)
         row_height = max(
             p(47), self.appearance.card.metrics("linespace") +
-            self.appearance.small.metrics("linespace") + p(9),
+            self.appearance.small.metrics("linespace") + p(12),
             min(p(76), self.body.winfo_height() // NUM_PERIODS),
         )
         height = row_height * NUM_PERIODS
