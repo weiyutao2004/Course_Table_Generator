@@ -22,6 +22,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       artifact: ${{ steps.version.outputs.artifact }}
+
     steps:
       - name: 验证版本标签
         id: version
@@ -104,6 +105,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+
     steps:
       - name: 下载构建产物
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -121,8 +123,17 @@ jobs:
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
             jq -cs --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]')
           count=$(jq 'length' <<< "$releases")
+
           if [[ "$count" == 0 ]]; then
             url=$(gh release create "$RELEASE_TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" \
               --verify-tag --draft --title "$RELEASE_TAG" \
               --notes 'Windows x64 ZIP。解压后运行 CourseTable.exe。')
           elif [[ "$count" == 1 && $(jq -r '.[0].draft' <<< "$releases") == true ]]; then
+            gh release upload "$RELEASE_TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --clobber
+            url=$(jq -r '.[0].html_url' <<< "$releases")
+          else
+            echo '该标签已有正式 Release 或多条 Release 记录。本次 ZIP 可从 Actions 的 Artifacts 下载。' >&2
+            exit 1
+          fi
+
+          printf 'Windows ZIP 已上传到 [Release 草稿](%s)。\n' "$url" >> "$GITHUB_STEP_SUMMARY"
