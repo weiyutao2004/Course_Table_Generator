@@ -24,9 +24,12 @@ Class_table/
 ├── gui.py         # 界面层（Tkinter GUI）
 ├── schedule_view.py  # 周课表视图
 ├── ui_style.py       # 配色、字体和控件样式
+├── calendar_data.py  # 一次性事件、假期和调课规则
+├── calendar_view.py  # 日历管理界面
 └── data/
     ├── courses.json   # 示例课程数据
-    └── config.json    # 应用配置（学期、作息、提醒）
+    ├── config.json    # 应用配置（学期、作息、提醒）
+    └── calendar.json  # 事件、假期和调课（首次保存时生成）
 ```
 
 ## 运行方式
@@ -34,6 +37,12 @@ Class_table/
 ```bash
 python main.py
 ```
+
+## Windows 打包与发布
+
+将 [打包工作流](.github/workflows/windows-release.yml) 放到默认分支后，在 GitHub 仓库打开 **Actions → Windows 打包 → Run workflow**。选择默认分支，输入已经推送的标签，例如 `v1.1.0`。工作流从该标签检出源码，生成 `CourseTable-v1.1.0-windows-x64.zip`，并在 Windows runner 解压验证程序能启动。
+
+在运行结果的 **Artifacts** 或对应的 **Release 草稿**下载 ZIP。解压后双击 `CourseTable/CourseTable.exe`，保留同目录的 `_internal`。Windows 实测通过后，再在草稿页面点击 **Publish release**。重复构建同一标签会更新草稿里的同名 ZIP；如该版本已正式发布，ZIP 仍可从 **Artifacts** 下载。
 
 ## 使用说明
 
@@ -67,6 +76,14 @@ python main.py
 ### 作息与提醒
 
 在「更多 → 作息时间表」可编辑每节的开始、结束时间，课表和提醒会使用同一份作息。「恢复默认」可把表单恢复为原作息，点击「保存作息」应用。课前提醒按实际日期计算，浏览其他周的课表时仍会提醒当天的课程。
+
+### 一次性事件和假期调课
+
+- 在「事件」页添加标题、日期和开始时间，也可填写结束时间、地点与备注。双击事件可看准确时间，或跳到所在周。周课表按作息定位事件，首节以前和末节以后的事件分别放在「课前」与「课后」。
+- 在「更多 → 假期与调课」可指定单天或连续多天停课。假期停课会影响课程提醒，当天的一次性事件照常保留。
+- 添加调课时选来源日期和目标日期，再选「互换」或「单向移动」。可调整课程和事件，也可只勾选其中一项。单向移动可保留目标日期已有安排，也可用来源安排覆盖。
+- 保存前可预览涉及日期的原安排、调整后安排和时间冲突。多条调课按列表顺序应用，假期日期的课程仍停课。编辑或删除规则会重新计算安排，课程提醒按调整后的日期触发。
+- 日历数据单独保存在 `calendar.json`。备份或换电脑时，可与 `courses.json` 和 `config.json` 一起复制。
 
 ## 数据格式
 

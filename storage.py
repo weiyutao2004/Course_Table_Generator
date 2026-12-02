@@ -106,6 +106,22 @@ def save_config(updates: dict) -> None:
     print(f"[storage] 已保存配置到 {CONFIG_PATH}")
 
 
+def load_calendar():
+    from calendar_data import Calendar
+
+    try:
+        with open(os.path.join(DATA_DIR, "calendar.json"), "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return Calendar()
+    return Calendar.from_dict(data)
+
+
+def save_calendar(calendar):
+    ensure_data_dir()
+    _write_json(os.path.join(DATA_DIR, "calendar.json"), calendar.to_dict())
+
+
 # ---------------------------------------------------------------------------
 # JSON 读写
 # ---------------------------------------------------------------------------

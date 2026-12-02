@@ -417,32 +417,43 @@ class UpcomingClass:
     end: datetime.datetime
     classroom: str
     teacher: str
+    first_period: int = 0
+    last_period: int = 0
 
     @property
     def key(self):
         return self.course.id, self.start, self.end, self.classroom, self.teacher
 
 
-def upcoming_classes(courses, term_start, now, period_times, reminder_minutes):
+def scheduled_classes(courses, term_start, date, period_times, *, source_date=None):
+    """Resolve regular lessons using the source weekday and its academic week."""
+    origin = source_date or date
+    if term_start is None or origin < term_start:
+        return
+    week = date_to_week(origin, term_start)
+    for course in courses:
+        for day, start, end, room, teacher in course.slots(week):
+            if day != origin.weekday() or start not in period_times or end not in period_times:
+                continue
+            begins = datetime.datetime.combine(date, datetime.time.fromisoformat(period_times[start][0]))
+            ends = datetime.datetime.combine(date, datetime.time.fromisoformat(period_times[end][1]))
+            yield UpcomingClass(course, begins, ends, room, teacher, start, end)
+
+
+def upcoming_classes(courses, term_start, now, period_times, reminder_minutes, *, calendar=None):
     """Find actual occurrences within the reminder window, including midnight."""
     if term_start is None:
         return []
     until = now + datetime.timedelta(minutes=reminder_minutes)
+    earliest = now.replace(second=0, microsecond=0)
     upcoming = {}
     for offset in range((until.date() - now.date()).days + 1):
         date = now.date() + datetime.timedelta(days=offset)
-        if date < term_start:
-            continue
-        week = date_to_week(date, term_start)
-        for course in courses:
-            for day, start, end, room, teacher in course.slots(week):
-                if day != date.weekday() or start not in period_times or end not in period_times:
-                    continue
-                begins = datetime.datetime.combine(date, datetime.time.fromisoformat(period_times[start][0]))
-                ends = datetime.datetime.combine(date, datetime.time.fromisoformat(period_times[end][1]))
-                if now.replace(second=0, microsecond=0) <= begins <= until:
-                    occurrence = UpcomingClass(course, begins, ends, room, teacher)
-                    upcoming[occurrence.key] = occurrence
+        lessons = (calendar.day(date, courses, term_start, period_times).lessons if calendar
+                   else scheduled_classes(courses, term_start, date, period_times))
+        for lesson in lessons:
+            if earliest <= lesson.start <= until:
+                upcoming[lesson.key] = lesson
     return sorted(upcoming.values(), key=lambda occurrence: occurrence.start)
 
 

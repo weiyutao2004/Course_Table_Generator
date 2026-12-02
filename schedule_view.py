@@ -2,9 +2,11 @@
 
 import datetime
 import tkinter as tk
+from dataclasses import replace
 from tkinter import ttk
 from zlib import crc32
 
+from calendar_data import Event
 from logic import NUM_PERIODS, PERIOD_TIMES, WEEKDAY_NAMES_CN
 from ui_style import (
     ACCENT, ACCENT_LIGHT, COURSE_COLORS, INK, LINE, MUTED, SUBTLE, SURFACE,
@@ -13,10 +15,13 @@ from ui_style import (
 
 
 class ScheduleTableFrame(ttk.Frame):
-    def __init__(self, parent, appearance, on_course):
+    def __init__(self, parent, appearance, on_course, on_event=None):
         super().__init__(parent, style="Surface.TFrame")
         self.appearance = appearance
         self.on_course = on_course
+        self.on_event = on_event
+        self.day_labels = []
+        self.early_row = self.late_row = 0
         self.days = [[] for _ in WEEKDAY_NAMES_CN]
         self.week_start = None
         self.period_times = PERIOD_TIMES
@@ -61,6 +66,8 @@ class ScheduleTableFrame(ttk.Frame):
     def resize_fonts(self):
         a = self.appearance
         self.header_height = a.bold.metrics("linespace") + a.small.metrics("linespace") + a.px(18)
+        if any(self.day_labels):
+            self.header_height += a.small.metrics("linespace")
         self.period_width = max(a.text_px(78), a.small.measure("20:45–21:30") + a.px(14))
         self.corner.configure(width=self.period_width, height=self.header_height)
         self.header.configure(height=self.header_height)
@@ -77,17 +84,71 @@ class ScheduleTableFrame(ttk.Frame):
     def update_table(self, schedule, week_start, today=None, *, week=None, period_times=None):
         self.week_start = week_start
         self.today = today
+        self._set_day_labels([])
+        self.early_row = self.late_row = 0
         self.period_times = PERIOD_TIMES if period_times is None else period_times
         for day in range(7):
             courses = {id(course): course for cell in schedule[day].values() for course in cell}
             slots = {
-                (id(course), start, end, room): (start, end, course, room)
+                (id(course), start, end, room): (start - 1, end, course, room)
                 for course in courses.values()
                 for weekday, start, end, room, _ in course.slots(week)
                 if weekday == day
             }
             self.days[day] = self._layout_day(slots.values())
         self._queue_draw()
+
+    def update_days(self, days, today, period_times):
+        self.week_start = days[0].date
+        self.today = today
+        self.period_times = period_times
+        self._set_day_labels(["、".join(day.holidays) or ("已调课" if day.adjusted else "") for day in days])
+        minutes = [tuple(map(self._minutes, period_times[period])) for period in range(1, NUM_PERIODS + 1)]
+        events = [event for day in days for event in day.events]
+        self.early_row = int(any(self._minutes(event.start.strftime("%H:%M")) < minutes[0][0] for event in events))
+        self.late_row = int(any(self._minutes(event.start.strftime("%H:%M")) >= minutes[-1][1] for event in events))
+        for index, day in enumerate(days):
+            slots = {(lesson.first_period - 1, lesson.last_period, lesson.course.id, lesson.classroom):
+                     (lesson.first_period - 1, lesson.last_period, lesson.course, lesson.classroom)
+                     for lesson in day.lessons}
+            cards = list(slots.values())
+            for event in day.events:
+                start, end = self._event_rows(event, minutes)
+                cards.append((start, end, replace(event, date=day.date), event.location))
+            self.days[index] = self._layout_day(cards)
+        self._queue_draw()
+
+    def _set_day_labels(self, labels):
+        resize = any(self.day_labels) != any(labels)
+        self.day_labels = labels
+        if resize:
+            self.resize_fonts()
+
+    @staticmethod
+    def _minutes(clock):
+        hour, minute = map(int, clock.split(":"))
+        return hour * 60 + minute
+
+    def _event_rows(self, event, periods):
+        start = event.start.hour * 60 + event.start.minute
+        if start < periods[0][0]:
+            return -1, 0
+        if start >= periods[-1][1]:
+            return NUM_PERIODS, NUM_PERIODS + 1
+
+        def position(minute):
+            for index, (first, last) in enumerate(periods):
+                if minute < first:
+                    return index
+                if minute < last:
+                    return index + (minute - first) / (last - first)
+            return NUM_PERIODS
+
+        top = min(NUM_PERIODS - 1, max(0, position(start) - .35))
+        bottom = top + 1
+        if event.end:
+            bottom = max(bottom, position(event.end.hour * 60 + event.end.minute))
+        return top, bottom
 
     @staticmethod
     def _layout_day(slots):
@@ -96,18 +157,18 @@ class ScheduleTableFrame(ttk.Frame):
         lanes = []
         cards = []
         for start, end, course, room in sorted(
-            slots, key=lambda slot: (slot[0], slot[1], slot[2].id)
+            slots, key=lambda slot: (slot[0], slot[1])
         ):
-            if lanes and start > max(lanes):
+            if lanes and start >= max(lanes):
                 groups.append((len(lanes), cards))
                 lanes, cards = [], []
             lane = next((index for index, occupied_until in enumerate(lanes)
-                         if occupied_until < start), len(lanes))
+                         if occupied_until <= start), len(lanes))
             if lane == len(lanes):
                 lanes.append(end)
             else:
                 lanes[lane] = end
-            cards.append((lane, max(1, start), min(NUM_PERIODS, end), course, room))
+            cards.append((lane, start, end, course, room))
         if cards:
             groups.append((len(lanes), cards))
         return groups
@@ -132,9 +193,9 @@ class ScheduleTableFrame(ttk.Frame):
         row_height = max(
             p(47), self.appearance.card.metrics("linespace") +
             self.appearance.small.metrics("linespace") + p(12),
-            min(p(76), self.body.winfo_height() // NUM_PERIODS),
+            min(p(76), self.body.winfo_height() // (NUM_PERIODS + self.early_row + self.late_row)),
         )
-        height = row_height * NUM_PERIODS
+        height = row_height * (NUM_PERIODS + self.early_row + self.late_row)
         for canvas in (self.header, self.periods, self.body):
             canvas.delete("all")
         self._cards.clear()
@@ -159,17 +220,17 @@ class ScheduleTableFrame(ttk.Frame):
             self.body.create_line(right - 1, 0, right - 1, height, fill=LINE)
             left = right
 
-        for period in range(1, NUM_PERIODS + 1):
-            bottom = period * row_height
+        for index in range(-self.early_row, NUM_PERIODS + self.late_row):
+            bottom = (index + self.early_row + 1) * row_height
             self.body.create_line(0, bottom - 1, width, bottom - 1, fill=LINE)
-            self._draw_period(period, bottom - row_height, bottom)
+            self._draw_period(index + 1, bottom - row_height, bottom)
 
         for (left, day_width), groups in zip(columns, self.days):
             for lanes, cards in groups:
                 for lane, start, end, course, room in cards:
                     self._draw_card(course, room, left + day_width * lane / lanes,
                                     left + day_width * (lane + 1) / lanes,
-                                    (start - 1) * row_height, end * row_height)
+                                    (start + self.early_row) * row_height, (end + self.early_row) * row_height)
 
     def _draw_day_heading(self, day, left, right):
         a = self.appearance
@@ -179,11 +240,17 @@ class ScheduleTableFrame(ttk.Frame):
             self.header.create_rectangle(left, 0, right, self.header_height,
                                          fill=ACCENT_LIGHT, outline="")
         date = self.week_start + datetime.timedelta(days=day) if self.week_start else None
-        self.header.create_text(middle, self.header_height * (.34 if date else .5), text=WEEKDAY_NAMES_CN[day],
+        labeled = any(self.day_labels)
+        baseline = self.header_height - (a.small.metrics("linespace") if labeled else 0)
+        self.header.create_text(middle, baseline * (.34 if date else .5), text=WEEKDAY_NAMES_CN[day],
                                 fill=ACCENT if selected else INK, font=a.bold)
         if date:
-            self.header.create_text(middle, self.header_height * .73, text=f"{date.month:02d}.{date.day:02d}",
+            self.header.create_text(middle, baseline * .73, text=f"{date.month:02d}.{date.day:02d}",
                                     fill=ACCENT if selected else MUTED, font=a.small)
+        if labeled and self.day_labels[day]:
+            label = self._fit_text(self.day_labels[day], a.small, right - left - a.px(10))
+            self.header.create_text(middle, (baseline + self.header_height) / 2 - a.px(3),
+                                    text=label, fill=ACCENT, font=a.small)
         self.header.create_line(right - 1, 0, right - 1, self.header_height, fill=LINE)
         self.header.create_line(left, self.header_height - 1, right, self.header_height - 1, fill=LINE)
         if selected:
@@ -193,11 +260,15 @@ class ScheduleTableFrame(ttk.Frame):
     def _draw_period(self, period, top, bottom):
         a = self.appearance
         middle = self.period_width / 2
-        start, end = self.period_times[period]
-        self.periods.create_text(middle, top + (bottom - top) * .34,
-                                 text=f"{period:02d}", fill=INK, font=a.bold)
-        self.periods.create_text(middle, top + (bottom - top) * .72,
-                                 text=f"{start}–{end}", fill=MUTED, font=a.small)
+        if period in self.period_times:
+            start, end = self.period_times[period]
+            self.periods.create_text(middle, top + (bottom - top) * .34,
+                                     text=f"{period:02d}", fill=INK, font=a.bold)
+            self.periods.create_text(middle, top + (bottom - top) * .72,
+                                     text=f"{start}–{end}", fill=MUTED, font=a.small)
+        else:
+            self.periods.create_text(middle, (top + bottom) / 2,
+                                     text="课前" if period < 1 else "课后", fill=MUTED, font=a.small)
         self.periods.create_line(0, bottom - 1, self.period_width, bottom - 1, fill=LINE)
         self.periods.create_line(self.period_width - 1, top, self.period_width - 1, bottom, fill=LINE)
 
@@ -208,16 +279,21 @@ class ScheduleTableFrame(ttk.Frame):
         top, bottom = top + p(3), bottom - p(4)
         tag = f"card{len(self._cards)}"
         self._cards[tag] = course
-        color = crc32(course.course_name.encode("utf-8")) % len(COURSE_COLORS)
-        bg, stripe, fg = COURSE_COLORS[color]
+        if isinstance(course, Event):
+            bg, stripe, fg = "#fbe4f3", "#b13073", "#762052"
+            title, detail = course.title, course.time_label
+        else:
+            color = crc32(course.course_name.encode("utf-8")) % len(COURSE_COLORS)
+            bg, stripe, fg = COURSE_COLORS[color]
+            title, detail = course.course_name, classroom
         rounded_rect(self.body, left, top, right, bottom, p(8), fill=bg, tags=tag)
         rounded_rect(self.body, left + p(4), top + p(7), left + p(7), bottom - p(7),
                      p(2), fill=stripe, tags=tag)
 
         title_width = right - left - p(20)
-        room = self._fit_text(" ".join(classroom.split()), a.small, title_width)
+        room = self._fit_text(" ".join(detail.split()), a.small, title_width)
         title_y = top + p(4)
-        title = " ".join(course.course_name.split())
+        title = " ".join(title.split())
         lines = [self._fit_text(title, a.card, title_width)]
         two_lines_height = a.card.metrics("linespace") * 2
         if room:
@@ -278,5 +354,8 @@ class ScheduleTableFrame(ttk.Frame):
     def _open_card(self, _event):
         self.body.focus_set()
         course = self._current_course()
-        if course is not None:
+        if isinstance(course, Event):
+            if self.on_event:
+                self.on_event(course)
+        elif course is not None:
             self.on_course(course)

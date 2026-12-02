@@ -23,9 +23,12 @@ import tkinter as tk
 from tkinter import ttk, filedialog, font, messagebox
 from dataclasses import replace
 
+from calendar_data import Calendar
+from calendar_view import CalendarUI
 from logic import (
     PERIOD_TIMES,
     CourseManager,
+    date_to_week,
     find_conflicts,
     format_conflict_message,
     format_periods,
@@ -44,9 +47,11 @@ from model import Course, Session
 from storage import (
     DEFAULT_JSON_PATH,
     ensure_user_data,
+    load_calendar,
     load_config,
     load_from_csv,
     load_from_json,
+    save_calendar,
     save_config,
     save_to_csv,
     save_to_json,
@@ -310,12 +315,21 @@ class MainApp:
         self._notified = {key for key in history if isinstance(key, str)} if isinstance(history, list) else set()
         self._reminder_job = None
         self._load_error = None
+        self._calendar_week = None
+        self._calendar_error = None
+        try:
+            self.calendar = load_calendar()
+        except (OSError, ValueError) as error:
+            self.calendar = Calendar()
+            self._calendar_error = error
 
         self._build_header()
         self._build_content()
 
         # 加载默认数据
         self._load_default_data()
+        if self._calendar_error is not None:
+            messagebox.showerror("读取日历失败", str(self._calendar_error), parent=root)
 
         # 周数改变时自动刷新课表
         self.current_week.trace_add("write", self._on_week_changed)
@@ -357,7 +371,7 @@ class MainApp:
 
         self.view = tk.StringVar(value="schedule")
         navigation = ttk.Frame(bar, style="Surface.TFrame")
-        for value, label in (("schedule", "周课表"), ("courses", "课程管理")):
+        for value, label in (("schedule", "周课表"), ("courses", "课程管理"), ("events", "事件")):
             ttk.Radiobutton(navigation, text=label, value=value, variable=self.view,
                             style="Nav.TRadiobutton", command=self._show_view).pack(
                 side="left", padx=(0, p(4))
@@ -378,6 +392,7 @@ class MainApp:
         menu.add_command(label="显示本周课程", command=self._show_week_courses)
         menu.add_command(label="学期与提醒设置…", command=self._open_settings)
         menu.add_command(label="作息时间表…", command=self._open_period_times)
+        menu.add_command(label="假期与调课", command=lambda: self._open_view("rules"))
         menu.add_command(label="界面字号…", command=self._open_font_settings)
         menu.add_separator()
         menu.add_command(label="清空全部课程", command=self._clear_all)
@@ -426,7 +441,7 @@ class MainApp:
         self.week_spinbox.pack(side="left", padx=p(5))
         ttk.Button(controls, text="›", width=2, command=lambda: self._step_week(1)).pack(side="left")
         self.current_week_button = ttk.Button(
-            controls, command=lambda: self._set_to_actual_week() if self.term_start else self._open_settings()
+            controls, command=self._go_current_week
         )
         self.current_week_button.pack(side="left", padx=(p(8), 0))
 
@@ -444,20 +459,87 @@ class MainApp:
 
         border = tk.Frame(self.schedule_page, background=LINE, padx=p(1), pady=p(1))
         border.grid(row=1, column=0, sticky="nsew")
-        self.table_frame = ScheduleTableFrame(border, self.appearance, self._show_course)
+        self.table_frame = ScheduleTableFrame(
+            border, self.appearance, self._show_course, self._show_event
+        )
         self.table_frame.pack(fill="both", expand=True)
         self.course_list = CourseListFrame(
             self.content, self.appearance, self.manager,
             on_delete=self._delete_courses,
             on_course=self._show_course,
         )
+        self.calendar_ui = CalendarUI(self, self.content)
+        self.pages = {
+            "schedule": self.schedule_page, "courses": self.course_list,
+            "events": self.calendar_ui.events, "rules": self.calendar_ui.rules,
+        }
         self._show_view()
 
     def _show_view(self):
-        self.schedule_page.pack_forget()
-        self.course_list.pack_forget()
-        page = self.course_list if self.view.get() == "courses" else self.schedule_page
+        name = self.view.get()
+        for key, page in self.pages.items():
+            if key != name:
+                page.pack_forget()
+        page = self.pages[name]
+        if name in ("events", "rules"):
+            page.refresh()
         page.pack(fill="both", expand=True)
+
+    def _open_view(self, name):
+        self.view.set(name)
+        self._show_view()
+
+    def _show_event(self, event):
+        self.calendar_ui.show_event(event)
+
+    def resolve_calendar_day(self, date, calendar=None):
+        calendar = self.calendar if calendar is None else calendar
+        return calendar.day(date, self.manager.get_all(), self.term_start, self.period_times)
+
+    def commit_calendar(self, calendar, parent):
+        if self._calendar_error is not None:
+            messagebox.showerror(
+                "无法保存日历", f"日历文件读取失败，原文件已保留。\n{self._calendar_error}", parent=parent
+            )
+            return False
+        try:
+            save_calendar(calendar)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("保存日历失败", str(error), parent=parent)
+            return False
+        self.calendar = calendar
+        self.calendar_ui.events.refresh()
+        self.calendar_ui.rules.refresh()
+        self.refresh_schedule()
+        self._update_reminder_state()
+        return True
+
+    def calendar_entry_date(self):
+        today = datetime.date.today()
+        start = self._visible_week_start()
+        if start is not None and not 0 <= (today - start).days <= 6:
+            return start.isoformat()
+        return today.isoformat()
+
+    def _visible_week_start(self):
+        if self._calendar_week is not None:
+            return self._calendar_week
+        if self.term_start is not None:
+            return get_week_date_range(self._get_selected_week(), self.term_start)[0]
+        return None
+
+    def show_calendar_date(self, date):
+        monday = date - datetime.timedelta(days=date.weekday())
+        if (datetime.date.max - monday).days < 6:
+            messagebox.showwarning("无法定位", "该日期所在周超出日期范围。", parent=self.root)
+            return
+        week = date_to_week(date, self.term_start) if self.term_start else 0
+        self._calendar_week = None if week else monday
+        self._open_view("schedule")
+        if week:
+            self.current_week.set(week)
+        else:
+            self.refresh_schedule()
 
     def _open_dialog(self, title):
         dialog = tk.Toplevel(self.root)
@@ -468,12 +550,23 @@ class MainApp:
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         return dialog
 
-    def _place_dialog(self, dialog, focus):
+    def _place_dialog(self, dialog, focus, *, fit_screen=False):
         dialog.update_idletasks()
         width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
         x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
         y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
-        dialog.geometry(f"+{x}+{y}")
+        if fit_screen:
+            left, top = self.root.winfo_vrootx(), self.root.winfo_vrooty()
+            right = left + self.root.winfo_vrootwidth()
+            bottom = top + self.root.winfo_vrootheight()
+            margin = self.appearance.px(24)
+            width = min(width, right - left - margin)
+            height = min(height, bottom - top - margin * 2)
+            x = max(left, min(x, right - width))
+            y = max(top + margin, min(y, bottom - height - margin))
+            dialog.geometry(f"{width}x{height}+{x}+{y}")
+        else:
+            dialog.geometry(f"+{x}+{y}")
         dialog.deiconify()
         dialog.wait_visibility()
         dialog.grab_set()
@@ -527,6 +620,8 @@ class MainApp:
                 self.appearance.set_font_size(size)
                 self.table_frame.resize_fonts()
                 self.course_list.resize_fonts()
+                self.calendar_ui.events.resize_fonts()
+                self.calendar_ui.rules.resize_fonts()
 
         actions = ttk.Frame(panel)
         actions.pack(fill="x", pady=(p(12), 0))
@@ -757,23 +852,34 @@ class MainApp:
     def refresh_schedule(self):
         """刷新课表显示。"""
         week = self._get_selected_week()
-        courses = self.manager.get_courses_for_week(week)
-        schedule = generate_schedule(courses, week)
-        has_term = self.term_start is not None
-        date = datetime.date.today()
-        start, end = get_week_date_range(week, self.term_start) if has_term else (None, None)
-        today = date.weekday() if has_term and max(start, self.term_start) <= date <= end else None
-        self.table_frame.update_table(schedule, start, today=today, week=week, period_times=self.period_times)
-        self.week_heading.configure(text=f"第 {week} 周")
-        self.current_week_button.configure(text="回到本周" if has_term else "设置开学日期")
-        if not has_term:
+        start = self._visible_week_start()
+        date_view = self._calendar_week is not None
+        self.week_heading.configure(text="日期课表" if date_view else f"第 {week} 周")
+        self.week_spinbox.state(["disabled"] if date_view else ["!disabled"])
+        self.current_week_button.configure(text=(
+            "返回周次" if date_view else "回到本周" if self.term_start else "设置开学日期"
+        ))
+        if start is None:
+            courses = self.manager.get_courses_for_week(week)
+            self.table_frame.update_table(generate_schedule(courses, week), None,
+                                          week=week, period_times=self.period_times)
             self.week_date_label.configure(text="设置学期起始日期后可显示日期并启用提醒")
             return
+
+        days = [self.resolve_calendar_day(start + datetime.timedelta(days=index)) for index in range(7)]
+        end = days[-1].date
+        date = datetime.date.today()
+        today = date.weekday() if start <= date <= end else None
+        self.table_frame.update_days(days, today, self.period_times)
         first_date = f"{start.year}年{start.month}月{start.day}日"
         last_date = f"{end.month}月{end.day}日"
         if start.year != end.year:
             last_date = f"{end.year}年{last_date}"
-        summary = f"{len(courses)} 门课程" if courses else "本周没有课程"
+        count = len({lesson.course.id for day in days for lesson in day.lessons})
+        events = sum(len(day.events) for day in days)
+        summary = f"{count} 门课程" if count else "本周没有课程"
+        if events:
+            summary += f" · {events} 个事件"
         self.week_date_label.configure(text=f"{first_date} – {last_date}   ·   {summary}")
 
     def _on_week_changed(self, *_args):
@@ -798,10 +904,24 @@ class MainApp:
             return 1
 
     def _step_week(self, offset):
+        if self._calendar_week is not None:
+            try:
+                date = self._calendar_week + datetime.timedelta(weeks=offset)
+            except OverflowError:
+                return
+            self.show_calendar_date(date)
+            return
         week = min(max(1, self._get_selected_week() + offset), self._last_calendar_week())
         self.current_week.set(week)
 
+    def _go_current_week(self):
+        if self._calendar_week is not None or self.term_start:
+            self._set_to_actual_week()
+        else:
+            self._open_settings()
+
     def _set_to_actual_week(self):
+        self._calendar_week = None
         actual = get_current_week(self.term_start) if self.term_start else 1
         self.week_spinbox.configure(to=min(max(60, actual), self._last_calendar_week()))
         self.current_week.set(actual)
@@ -902,10 +1022,16 @@ class MainApp:
 
     def _show_week_courses(self):
         week = self._get_selected_week()
-        courses = self.manager.get_courses_for_week(week)
-        lines = [f"{course.course_name}：{'; '.join(self._describe_arrangements(course, week))}"
-                 for course in courses]
-        messagebox.showinfo(f"第 {week} 周课程", "\n".join(lines) or "本周没有课程", parent=self.root)
+        start = self._visible_week_start()
+        if start is None:
+            courses = self.manager.get_courses_for_week(week)
+            lines = [f"{course.course_name}：{'; '.join(self._describe_arrangements(course, week))}"
+                     for course in courses]
+        else:
+            days = [self.resolve_calendar_day(start + datetime.timedelta(days=index)) for index in range(7)]
+            lines = [f"{day.date:%m-%d} {lesson.start:%H:%M}  {lesson.course.course_name}  {lesson.classroom}"
+                     for day in days for lesson in day.lessons]
+        messagebox.showinfo("本周课程", "\n".join(lines) or "本周没有课程", parent=self.root)
 
     def _load_default_data(self):
         try:
@@ -928,7 +1054,8 @@ class MainApp:
         self._reminder_job = None
         now = datetime.datetime.now()
         upcoming = upcoming_classes(
-            self.manager.get_all(), self.term_start, now, self.period_times, self.reminder_minutes
+            self.manager.get_all(), self.term_start, now, self.period_times, self.reminder_minutes,
+            calendar=self.calendar,
         )
         recent = now.date().isoformat()
         self._notified = {key for key in self._notified if key[:10] >= recent}
