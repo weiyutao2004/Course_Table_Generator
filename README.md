@@ -1,6 +1,6 @@
 # 课程课表生成器 (Course Table Generator)
 
-一个轻量化的桌面课程课表应用，基于 Python + Tkinter 实现。
+一个轻量化的离线课程课表应用。Windows 版基于 Python 与 Tkinter，Android 版基于 Kotlin 与 Jetpack Compose，两端可恢复同一份完整备份。
 
 ## 功能特性
 
@@ -16,8 +16,11 @@
 ## 项目结构
 
 ```
-Class_table/
+Course-Table-Generator/
+├── android/       # Android Studio / Gradle 项目
+├── shared/        # 跨平台备份协议与共享测试样例
 ├── main.py        # 程序入口
+├── backup.py      # Windows 完整备份、恢复与中断回滚
 ├── model.py       # 数据模型（Course 类）
 ├── logic.py       # 核心逻辑（解析、课表生成、提醒）
 ├── storage.py     # 存储层（JSON/CSV 读写）
@@ -37,6 +40,26 @@ Class_table/
 ```bash
 python main.py
 ```
+
+## Android 版
+
+用 Android Studio 打开 `android/`，配置 JDK 17 或 21 和 Android SDK 35，选择设备后运行 `app`。应用支持 Android 8.0（API 26）及以上。
+
+也可在 `android/` 中运行 `./gradlew :app:assembleDebug :app:testDebugUnitTest`（Windows 使用 `gradlew.bat`）。调试 APK 会生成在 `android/app/build/outputs/apk/debug/app-debug.apk`。
+
+### 在 GitHub Actions 下载 APK
+
+推送到 `main` 的 Android 代码或共享备份样例变更会自动触发 **Android APK 打包**。也可在 **Actions → Android APK 打包 → Run workflow** 手动运行。成功后，在运行详情的 **Artifacts** 下载 `CourseTable-Android-debug.apk`。
+
+该 APK 使用 runner 的调试签名，适合试装。连续安装来自不同构建的 APK 时，Android 要求签名一致。需要更换签名时，先导出完整备份，再卸载旧版、安装 APK 并恢复数据。
+
+## Windows／Android 双向备份
+
+Windows 从「更多」菜单操作，Android 从「设置」操作。先选择「导出完整备份」，传输 JSON 文件，再在另一端选择「恢复完整备份」。恢复前会显示记录数量并要求确认。Windows 在数据目录保存 `backup-before-restore.json`；Android 可从设置中选择「撤销上次整份恢复」。
+
+备份包含课程、事件、假期、调课规则、开学日期、作息和提醒偏好。Android 的通知权限由系统管理，可在设置中授权。Windows 的「导出 JSON」与「导出 CSV」继续用于单独导出课程。
+
+协议和共用样例见 [shared/README.md](shared/README.md)。在仓库根目录执行 `python -m unittest discover -s shared/tests` 可验证 Windows 的备份和回滚逻辑。
 
 ## Windows 打包与发布
 
