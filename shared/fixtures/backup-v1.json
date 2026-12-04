@@ -1,0 +1,169 @@
+{
+  "format": "course-table-backup",
+  "schema_version": 1,
+  "courses": [
+    {
+      "course_name": "数据结构",
+      "teacher": "林老师",
+      "credits": 3.0,
+      "nature": "必修",
+      "id": 1,
+      "sessions": [
+        {
+          "weeks": [
+            [
+              1,
+              1
+            ]
+          ],
+          "periods": [
+            [
+              4,
+              1,
+              2
+            ]
+          ],
+          "classroom": "A101"
+        },
+        {
+          "weeks": [
+            [
+              2,
+              4
+            ]
+          ],
+          "periods": [
+            [
+              1,
+              3,
+              4
+            ]
+          ],
+          "classroom": "B203",
+          "teacher": "陈老师"
+        }
+      ]
+    },
+    {
+      "course_name": "交互设计",
+      "teacher": "王老师",
+      "credits": 2.0,
+      "nature": "",
+      "id": 2,
+      "sessions": [
+        {
+          "weeks": [
+            [
+              1,
+              4
+            ]
+          ],
+          "periods": [
+            [
+              5,
+              3,
+              4
+            ]
+          ],
+          "classroom": "设计室"
+        }
+      ]
+    }
+  ],
+  "calendar": {
+    "events": [
+      {
+        "id": "event-1",
+        "title": "选课说明会",
+        "date": "2026-09-11",
+        "start": "12:20",
+        "end": "12:50",
+        "location": "报告厅",
+        "note": "带学生证"
+      }
+    ],
+    "holidays": [
+      {
+        "id": "holiday-1",
+        "title": "假期",
+        "start": "2026-09-11",
+        "end": "2026-09-11"
+      }
+    ],
+    "adjustments": [
+      {
+        "id": "rule-1",
+        "mode": "move",
+        "source": "2026-09-11",
+        "target": "2026-09-12",
+        "include_events": true,
+        "keep_target": true,
+        "include_courses": true
+      },
+      {
+        "id": "rule-2",
+        "mode": "swap",
+        "source": "2026-09-12",
+        "target": "2026-09-15",
+        "include_events": false,
+        "keep_target": true,
+        "include_courses": true
+      }
+    ]
+  },
+  "settings": {
+    "term_start": "2026-09-07",
+    "period_times": [
+      [
+        "07:50",
+        "08:45"
+      ],
+      [
+        "08:55",
+        "09:40"
+      ],
+      [
+        "10:00",
+        "10:45"
+      ],
+      [
+        "10:55",
+        "11:40"
+      ],
+      [
+        "13:30",
+        "14:15"
+      ],
+      [
+        "14:25",
+        "15:10"
+      ],
+      [
+        "15:20",
+        "16:05"
+      ],
+      [
+        "16:15",
+        "17:00"
+      ],
+      [
+        "18:00",
+        "18:45"
+      ],
+      [
+        "18:55",
+        "19:40"
+      ],
+      [
+        "19:50",
+        "20:35"
+      ],
+      [
+        "20:45",
+        "21:30"
+      ]
+    ],
+    "reminder_enabled": true,
+    "reminder_minutes": 30
+  }
+}

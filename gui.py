@@ -23,6 +23,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, font, messagebox
 from dataclasses import replace
 
+import backup
 from calendar_data import Calendar
 from calendar_view import CalendarUI
 from logic import (
@@ -294,6 +295,12 @@ class MainApp:
         self.root = root
         self.root.title("课程课表生成器")
         self.root.configure(background=BG)
+        try:
+            backup.recover_restore()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("恢复本地数据失败", str(error), parent=root)
+            root.destroy()
+            return
         config = load_config()
         self.appearance = Appearance(root, config.get("font_size", DEFAULT_FONT_SIZE))
         self._set_initial_geometry()
@@ -387,6 +394,9 @@ class MainApp:
         menu.add_command(label="导入 CSV…", command=self._import_csv)
         menu.add_command(label="导出 JSON…", command=self._export_json)
         menu.add_command(label="导出 CSV…", command=self._export_csv)
+        menu.add_separator()
+        menu.add_command(label="导出完整备份…", command=self._export_full_backup)
+        menu.add_command(label="恢复完整备份…", command=self._restore_full_backup)
         menu.add_separator()
         menu.add_command(label="保存课表", command=lambda: self._save_courses(show_message=True))
         menu.add_command(label="显示本周课程", command=self._show_week_courses)
@@ -985,6 +995,67 @@ class MainApp:
             for session in course.arrangements()
         )
         return course.course_name, course.teacher, course.credits, course.nature, sessions
+
+    def _current_backup(self):
+        return backup.current(self.manager.get_all(), self.calendar, self.term_start,
+                              self.period_times, self.reminder_enabled, self.reminder_minutes)
+
+    def _export_full_backup(self):
+        if self._load_error or self._calendar_error:
+            messagebox.showerror("无法导出", "请先修复读取失败的本地数据。", parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出完整备份", initialfile="CourseTable-backup.json", defaultextension=".json",
+            filetypes=[("JSON 备份", "*.json")], parent=self.root,
+        )
+        if path:
+            try:
+                backup.write(path, self._current_backup())
+            except (OSError, ValueError) as error:
+                messagebox.showerror("导出备份失败", str(error), parent=self.root)
+            else:
+                messagebox.showinfo("备份已导出", path, parent=self.root)
+
+    def _restore_full_backup(self):
+        if self._load_error or self._calendar_error:
+            messagebox.showerror("无法恢复", "请先修复读取失败的本地数据。", parent=self.root)
+            return
+        path = filedialog.askopenfilename(
+            title="恢复完整备份", filetypes=[("JSON 备份", "*.json")], parent=self.root,
+        )
+        if not path:
+            return
+        try:
+            incoming = backup.read(path)
+            calendar = incoming.calendar
+            summary = (f"课程 {len(incoming.courses)} 门，事件 {len(calendar.events)} 个，"
+                       f"假期 {len(calendar.holidays)} 条，调课 {len(calendar.adjustments)} 条。")
+            if not messagebox.askyesno(
+                "恢复完整备份", summary + "\n\n替换当前课表和校历？当前数据会先保存为恢复前备份。",
+                parent=self.root,
+            ):
+                return
+            backup.restore(incoming, self._current_backup())
+        except (OSError, ValueError) as error:
+            messagebox.showerror("恢复备份失败", str(error), parent=self.root)
+            return
+        manager = CourseManager()
+        for course in incoming.courses:
+            manager.add_course(course)
+        self.manager = self.course_list.manager = manager
+        self.calendar = calendar
+        self.term_start = self._parse_term_start(incoming.settings["term_start"])
+        self.period_times = validate_period_times(incoming.settings["period_times"])
+        self.reminder_enabled = incoming.settings["reminder_enabled"]
+        self.reminder_minutes = incoming.settings["reminder_minutes"]
+        self._notified.clear()
+        self.course_list.refresh()
+        self.calendar_ui.events.refresh()
+        self.calendar_ui.rules.refresh()
+        self._set_to_actual_week()
+        self.refresh_schedule()
+        self._update_reminder_state()
+        messagebox.showinfo("备份已恢复", summary, parent=self.root)
 
     def _export_json(self):
         """导出课程到 JSON 文件。"""
