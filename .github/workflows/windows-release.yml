@@ -82,6 +82,37 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $testDir
           $env:APPDATA = Join-Path $testDir 'appdata'
           $exe = Join-Path $testDir 'CourseTable/CourseTable.exe'
+          if (Test-Path -LiteralPath 'assets/course_table.ico') {
+            $env:PACKAGED_EXE = $exe
+            @'
+          import os
+          import struct
+          from pathlib import Path
+
+          import pefile
+
+          exe = Path(os.environ["PACKAGED_EXE"])
+          source = Path("assets/course_table.ico").read_bytes()
+          frame_count = struct.unpack_from("<H", source, 4)[0]
+          expected = set()
+          for index in range(frame_count):
+              size, offset = struct.unpack_from("<II", source, 14 + 16 * index)
+              expected.add(source[offset:offset + size])
+
+          pe = pefile.PE(str(exe))
+          resources = next(entry for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries if entry.id == 3)
+          actual = {
+              pe.get_data(language.data.struct.OffsetToData, language.data.struct.Size)
+              for image in resources.directory.entries for language in image.directory.entries
+          }
+          if not expected or not expected <= actual:
+              raise SystemExit("Built EXE does not contain every supplied ICO frame.")
+          if (exe.parent / "_internal/assets/course_table.png").read_bytes() != Path("assets/course_table.png").read_bytes():
+              raise SystemExit("Packaged Tk window icon does not match the source PNG.")
+          print(f"Verified {len(expected)} embedded EXE icon frames and the packaged window icon.")
+          '@ | python -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $app = Start-Process -FilePath $exe -WorkingDirectory $testDir -PassThru
           # This workflow can also build tags before the app was renamed.
           $appTitles = @('课程表', '课程课表生成器')
