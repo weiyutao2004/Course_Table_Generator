@@ -32,7 +32,7 @@ class Backup:
 
 def decode(data):
     if not isinstance(data, dict) or data.get("format") != FORMAT:
-        raise ValueError("请选择课程课表的完整备份文件")
+        raise ValueError("请选择课程表的完整备份文件")
     if type(data.get("schema_version")) is not int or data["schema_version"] != VERSION:
         raise ValueError("此版本无法读取该备份格式")
     calendar = data.get("calendar")

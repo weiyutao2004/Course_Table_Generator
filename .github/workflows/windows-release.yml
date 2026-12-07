@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 已推送的版本标签（例如 v1.1.0）
-        required: true
+        description: 已推送的版本标签；留空时构建所选分支
+        required: false
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-release-${{ inputs.tag }}
+  group: windows-release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -24,22 +24,30 @@ jobs:
       artifact: ${{ steps.version.outputs.artifact }}
 
     steps:
-      - name: 验证版本标签
+      - name: 确定构建版本
         id: version
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
-            throw '请输入 v1.1.0 这样的版本标签。'
+          if ([string]::IsNullOrEmpty($env:RELEASE_TAG)) {
+            $ref = $env:GITHUB_SHA
+            $version = $ref.Substring(0, 7)
+          } else {
+            if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
+              throw '请输入 v1.1.0 这样的版本标签，或留空构建分支。'
+            }
+            $ref = "refs/tags/$env:RELEASE_TAG"
+            $version = $env:RELEASE_TAG
           }
           "tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
-          "artifact=CourseTable-${env:RELEASE_TAG}-windows-x64" >> $env:GITHUB_OUTPUT
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "artifact=CourseTable-${version}-windows-x64" >> $env:GITHUB_OUTPUT
 
-      - name: 检出标签源码
+      - name: 检出源码
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: refs/tags/${{ steps.version.outputs.tag }}
+          ref: ${{ steps.version.outputs.ref }}
           persist-credentials: false
 
       - name: 安装 Python
@@ -53,7 +61,14 @@ jobs:
         run: |
           python -m pip install 'PyInstaller==6.22.3'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m PyInstaller --noconfirm --clean --onedir --windowed --name CourseTable main.py
+          $iconOptions = @()
+          if (Test-Path -LiteralPath 'assets/course_table.ico') {
+            $iconOptions += @('--icon', 'assets/course_table.ico')
+          }
+          if (Test-Path -LiteralPath 'assets/course_table.png') {
+            $iconOptions += @('--add-data', 'assets/course_table.png:assets')
+          }
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name CourseTable @iconOptions main.py
 
       - name: 验证 ZIP 可解压运行
         shell: pwsh
@@ -68,6 +83,8 @@ jobs:
           $env:APPDATA = Join-Path $testDir 'appdata'
           $exe = Join-Path $testDir 'CourseTable/CourseTable.exe'
           $app = Start-Process -FilePath $exe -WorkingDirectory $testDir -PassThru
+          # This workflow can also build tags before the app was renamed.
+          $appTitles = @('课程表', '课程课表生成器')
           try {
             $deadline = (Get-Date).AddSeconds(30)
             do {
@@ -75,13 +92,13 @@ jobs:
               if ($app.HasExited) {
                 throw "程序在显示窗口前退出（退出码 $($app.ExitCode)）。"
               }
-              if ($app.MainWindowTitle -eq '课程课表生成器' -and
+              if ($app.MainWindowTitle -in $appTitles -and
                   (Test-Path -LiteralPath (Join-Path $env:APPDATA 'CourseTable') -PathType Container)) {
                 break
               }
               Start-Sleep -Milliseconds 300
             } while ((Get-Date) -lt $deadline)
-            if ($app.MainWindowTitle -ne '课程课表生成器' -or
+            if ($app.MainWindowTitle -notin $appTitles -or
                 -not (Test-Path -LiteralPath (Join-Path $env:APPDATA 'CourseTable') -PathType Container)) {
               throw '启动测试超时，未看到课表窗口或程序数据目录。'
             }
@@ -101,6 +118,7 @@ jobs:
 
   upload-draft:
     needs: build
+    if: needs.build.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

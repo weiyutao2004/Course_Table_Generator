@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">课程表</string>
+    <color name="launcher_background">#5141BD</color>
+</resources>

@@ -11,24 +11,23 @@ from logic import parse_date_str
 from ui_style import INK, SURFACE
 
 
+CALENDAR_LABELS = {"events": "事件", "holidays": "假期", "adjustments": "调课"}
+
+
 class CalendarPage(ttk.Frame):
-    def __init__(self, parent, ui, events):
+    def __init__(self, parent, ui, kind):
         super().__init__(parent)
         self.ui = ui
-        self.events = events
+        self.kind = kind
         self.rows = {}
         p = ui.app.appearance.px
-        ttk.Label(self, text="事件" if events else "假期与调课", style="Title.TLabel").pack(anchor="w")
+        label = CALENDAR_LABELS[kind]
+        ttk.Label(self, text=label, style="Title.TLabel").pack(anchor="w")
         controls = ttk.Frame(self)
         controls.pack(fill="x", pady=(p(10), p(8)))
-        buttons = (
-            (("添加事件", "events"),) if events
-            else (("添加假期", "holidays"), ("添加调课", "adjustments"))
+        ttk.Button(controls, text=f"添加{label}", command=lambda: ui.edit(kind)).pack(
+            side="left", padx=(0, p(5))
         )
-        for title, kind in buttons:
-            ttk.Button(controls, text=title, command=lambda key=kind: ui.edit(key)).pack(
-                side="left", padx=(0, p(5))
-            )
         self.edit_button = ttk.Button(controls, text="编辑", command=self._edit)
         self.edit_button.pack(side="left", padx=(0, p(5)))
         self.delete_button = ttk.Button(controls, text="删除", command=self._delete)
@@ -38,10 +37,11 @@ class CalendarPage(ttk.Frame):
         frame.pack(fill="both", expand=True)
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
-        headings = (
-            (("日期", 113), ("时间", 118), ("事件", 170), ("地点", 115), ("原日期", 113))
-            if events else (("类型", 98), ("日期", 120), ("结束／目标日期", 140), ("名称／范围", 254))
-        )
+        headings = {
+            "events": (("日期", 113), ("时间", 118), ("事件", 170), ("地点", 115), ("原日期", 113)),
+            "holidays": (("假期名称", 180), ("开始日期", 120), ("结束日期", 120)),
+            "adjustments": (("方式", 95), ("来源日期", 120), ("目标日期", 120), ("调整范围", 235)),
+        }[kind]
         self.widths = [width for _, width in headings]
         columns = [str(index) for index in range(len(headings))]
         self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
@@ -74,17 +74,18 @@ class CalendarPage(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         self.rows.clear()
         calendar = self.ui.app.calendar
-        if self.events:
+        if self.kind == "events":
             rows = [(calendar.event_date(event), event) for event in calendar.events]
             rows.sort(key=lambda pair: (pair[0] is None, pair[0] or pair[1].date, pair[1].start, pair[1].title))
             for date, event in rows:
-                self._insert("events", event, (
+                self._insert(event, (
                     date.isoformat() if date else "已被调课覆盖", event.time_label,
                     event.title, event.location, event.date.isoformat() if event.date != date else "",
                 ))
-        else:
+        elif self.kind == "holidays":
             for holiday in sorted(calendar.holidays, key=lambda item: (item.start, item.end)):
-                self._insert("holidays", holiday, ("停课", holiday.start, holiday.end, holiday.title))
+                self._insert(holiday, (holiday.title, holiday.start, holiday.end))
+        else:
             for rule in calendar.adjustments:
                 kind = "互换" if rule.mode == "swap" else "单向移动"
                 scope = "课程和事件" if rule.include_courses and rule.include_events else (
@@ -92,14 +93,14 @@ class CalendarPage(ttk.Frame):
                 )
                 if rule.mode == "move":
                     scope += " · 保留目标原安排" if rule.keep_target else " · 覆盖目标原安排"
-                self._insert("adjustments", rule, (kind, rule.source, rule.target, scope))
+                self._insert(rule, (kind, rule.source, rule.target, scope))
         if selected and self.tree.exists(selected[0]):
             self.tree.selection_set(selected[0])
         self._selection_changed()
 
-    def _insert(self, kind, record, values):
-        key = f"{kind}:{record.id}"
-        self.rows[key] = kind, record
+    def _insert(self, record, values):
+        key = f"{self.kind}:{record.id}"
+        self.rows[key] = record
         self.tree.insert("", "end", iid=key, values=values)
 
     def _selected(self):
@@ -109,33 +110,38 @@ class CalendarPage(ttk.Frame):
     def _edit(self):
         selected = self._selected()
         if selected:
-            self.ui.edit(*selected)
+            self.ui.edit(self.kind, selected)
 
     def _details(self, event):
         if event.type == tk.EventType.ButtonPress and not self.tree.identify_row(event.y):
             return
         selected = self._selected()
-        if selected and selected[0] == "events":
-            self.ui.show_event(selected[1])
+        if selected and self.kind == "events":
+            self.ui.show_event(selected)
         else:
             self._edit()
 
     def _delete(self):
         selected = self._selected()
         if selected:
-            kind, record = selected
-            self.ui.delete(kind, record)
+            self.ui.delete(self.kind, selected)
 
 
 class CalendarUI:
     def __init__(self, app, parent):
         self.app = app
-        self.events = CalendarPage(parent, self, events=True)
-        self.rules = CalendarPage(parent, self, events=False)
+        self.pages = {kind: CalendarPage(parent, self, kind) for kind in CALENDAR_LABELS}
+
+    def refresh(self):
+        for page in self.pages.values():
+            page.refresh()
+
+    def resize_fonts(self):
+        for page in self.pages.values():
+            page.resize_fonts()
 
     def edit(self, kind, record=None):
-        labels = {"events": "事件", "holidays": "假期", "adjustments": "调课"}
-        title = ("编辑" if record else "添加") + labels[kind]
+        title = ("编辑" if record else "添加") + CALENDAR_LABELS[kind]
         dialog, panel = self._panel(title)
         if kind == "events":
             self._event_editor(dialog, panel, record)

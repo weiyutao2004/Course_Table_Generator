@@ -22,10 +22,11 @@ import re
 import tkinter as tk
 from tkinter import ttk, filedialog, font, messagebox
 from dataclasses import replace
+from pathlib import Path
 
 import backup
 from calendar_data import Calendar
-from calendar_view import CalendarUI
+from calendar_view import CALENDAR_LABELS, CalendarUI
 from logic import (
     PERIOD_TIMES,
     CourseManager,
@@ -52,6 +53,7 @@ from storage import (
     load_config,
     load_from_csv,
     load_from_json,
+    resource_base,
     save_calendar,
     save_config,
     save_to_csv,
@@ -293,7 +295,7 @@ class MainApp:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("课程课表生成器")
+        self.root.title("课程表")
         self.root.configure(background=BG)
         try:
             backup.recover_restore()
@@ -366,23 +368,31 @@ class MainApp:
         brand = ttk.Frame(bar, style="Surface.TFrame")
         brand.grid(row=0, column=0, sticky="w")
         size = p(33)
-        icon = tk.Canvas(brand, width=size, height=size, background=SURFACE, highlightthickness=0)
+        icon_path = Path(resource_base()) / "assets" / "course_table.png"
+        if icon_path.is_file():
+            self._window_icon = tk.PhotoImage(file=str(icon_path))
+            self.root.iconphoto(True, self._window_icon)
+            divisor = max(1, round(self._window_icon.width() / size))
+            self._header_icon = self._window_icon.subsample(divisor)
+            icon = ttk.Label(brand, image=self._header_icon, style="Surface.TLabel")
+        else:
+            icon = tk.Canvas(brand, width=size, height=size, background=SURFACE, highlightthickness=0)
+            rounded_rect(icon, 0, 0, size, size, p(9), fill=ACCENT)
+            rounded_rect(icon, p(8), p(10), p(25), p(25), p(3),
+                         outline=SURFACE, width=p(1.5), fill="")
+            icon.create_line(p(8), p(15), p(25), p(15), fill=SURFACE, width=p(1.5))
+            for x in (13, 20):
+                icon.create_line(p(x), p(8), p(x), p(12), fill=SURFACE, width=p(1.5))
         icon.pack(side="left", padx=(0, p(8)))
-        rounded_rect(icon, 0, 0, size, size, p(9), fill=ACCENT)
-        rounded_rect(icon, p(8), p(10), p(25), p(25), p(3),
-                     outline=SURFACE, width=p(1.5), fill="")
-        icon.create_line(p(8), p(15), p(25), p(15), fill=SURFACE, width=p(1.5))
-        for x in (13, 20):
-            icon.create_line(p(x), p(8), p(x), p(12), fill=SURFACE, width=p(1.5))
-        ttk.Label(brand, text="课程课表", style="Brand.TLabel").pack(side="left")
+        ttk.Label(brand, text="课程表", style="Brand.TLabel").pack(side="left")
 
         self.view = tk.StringVar(value="schedule")
         navigation = ttk.Frame(bar, style="Surface.TFrame")
-        for value, label in (("schedule", "周课表"), ("courses", "课程管理"), ("events", "事件")):
-            ttk.Radiobutton(navigation, text=label, value=value, variable=self.view,
-                            style="Nav.TRadiobutton", command=self._show_view).pack(
-                side="left", padx=(0, p(4))
-            )
+        tabs = []
+        labels = (("schedule", "周课表"), ("courses", "课程管理"), *CALENDAR_LABELS.items())
+        for value, label in labels:
+            tabs.append(ttk.Radiobutton(navigation, text=label, value=value, variable=self.view,
+                                        style="Nav.TRadiobutton", command=self._show_view))
 
         actions = ttk.Frame(bar, style="Surface.TFrame")
         actions.grid(row=0, column=2, sticky="e")
@@ -402,7 +412,6 @@ class MainApp:
         menu.add_command(label="显示本周课程", command=self._show_week_courses)
         menu.add_command(label="学期与提醒设置…", command=self._open_settings)
         menu.add_command(label="作息时间表…", command=self._open_period_times)
-        menu.add_command(label="假期与调课", command=lambda: self._open_view("rules"))
         menu.add_command(label="界面字号…", command=self._open_font_settings)
         menu.add_separator()
         menu.add_command(label="清空全部课程", command=self._clear_all)
@@ -411,19 +420,30 @@ class MainApp:
         tk.Frame(self.root, background=LINE, height=p(1)).pack(fill="x")
 
         def resize_header(_event=None):
-            width = bar.winfo_width()
-            stacked = width < brand.winfo_reqwidth() + actions.winfo_reqwidth() + p(42)
-            compact = width < (
-                brand.winfo_reqwidth() + navigation.winfo_reqwidth() +
-                actions.winfo_reqwidth() + p(70)
-            )
+            width = max(1, bar.winfo_width() - p(34))
+            gap = p(4)
+            tab_widths = [tab.winfo_reqwidth() for tab in tabs]
+            full_width = sum(tab_widths) + gap * (len(tabs) - 1)
+            sides_width = brand.winfo_reqwidth() + actions.winfo_reqwidth()
+            stacked = width < sides_width + p(8)
+            compact = width < sides_width + full_width + p(22)
             actions.grid(row=int(stacked), column=0 if stacked else 2,
                          columnspan=3 if stacked else 1,
                          pady=(p(5), 0) if stacked else 0)
             navigation.grid(row=int(compact) + int(stacked), column=0 if compact else 1,
                             columnspan=3 if compact else 1, sticky="w" if compact else "",
                             pady=(p(5), 0) if compact else 0)
-        for widget in (bar, brand, actions):
+            available = min(width, full_width)
+            row_height = max(tab.winfo_reqheight() for tab in tabs)
+            x = y = 0
+            for tab, tab_width in zip(tabs, tab_widths):
+                if x and x + tab_width > available:
+                    x = 0
+                    y += row_height + gap
+                tab.place(x=x, y=y)
+                x += tab_width + gap
+            navigation.configure(width=available, height=y + row_height)
+        for widget in (bar, brand, actions, *tabs):
             widget.bind("<Configure>", resize_header)
 
     def _build_content(self):
@@ -481,7 +501,7 @@ class MainApp:
         self.calendar_ui = CalendarUI(self, self.content)
         self.pages = {
             "schedule": self.schedule_page, "courses": self.course_list,
-            "events": self.calendar_ui.events, "rules": self.calendar_ui.rules,
+            **self.calendar_ui.pages,
         }
         self._show_view()
 
@@ -491,7 +511,7 @@ class MainApp:
             if key != name:
                 page.pack_forget()
         page = self.pages[name]
-        if name in ("events", "rules"):
+        if name in self.calendar_ui.pages:
             page.refresh()
         page.pack(fill="both", expand=True)
 
@@ -518,8 +538,7 @@ class MainApp:
             messagebox.showerror("保存日历失败", str(error), parent=parent)
             return False
         self.calendar = calendar
-        self.calendar_ui.events.refresh()
-        self.calendar_ui.rules.refresh()
+        self.calendar_ui.refresh()
         self.refresh_schedule()
         self._update_reminder_state()
         return True
@@ -630,8 +649,7 @@ class MainApp:
                 self.appearance.set_font_size(size)
                 self.table_frame.resize_fonts()
                 self.course_list.resize_fonts()
-                self.calendar_ui.events.resize_fonts()
-                self.calendar_ui.rules.resize_fonts()
+                self.calendar_ui.resize_fonts()
 
         actions = ttk.Frame(panel)
         actions.pack(fill="x", pady=(p(12), 0))
@@ -1050,8 +1068,7 @@ class MainApp:
         self.reminder_minutes = incoming.settings["reminder_minutes"]
         self._notified.clear()
         self.course_list.refresh()
-        self.calendar_ui.events.refresh()
-        self.calendar_ui.rules.refresh()
+        self.calendar_ui.refresh()
         self._set_to_actual_week()
         self.refresh_schedule()
         self._update_reminder_state()
