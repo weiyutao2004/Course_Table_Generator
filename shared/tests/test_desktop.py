@@ -50,6 +50,13 @@ class DesktopTest(unittest.TestCase):
         self.root.update()
         return self.root.grab_current()
 
+    def test_app_icon(self):
+        expected = Path(storage.resource_base()) / "assets" / "course_table.png"
+        self.assertEqual(Path(self.app._window_icon["file"]), expected)
+        header = str(self.app._header_icon)
+        self.assertTrue(any(header in w["image"] for w in widgets(self.root)
+                            if isinstance(w, ttk.Label) and w["image"]))
+
     def test_empty_slot_and_repeat_no_term(self):
         table = self.app.table_frame
         self.app.hourly.set(True)

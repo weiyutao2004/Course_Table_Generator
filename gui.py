@@ -22,6 +22,7 @@ import re
 import tkinter as tk
 from tkinter import ttk, filedialog, font, messagebox
 from dataclasses import replace
+from pathlib import Path
 
 import backup
 import planner_ui as planner
@@ -53,6 +54,7 @@ from storage import (
     load_config,
     load_from_csv,
     load_from_json,
+    resource_base,
     save_calendar,
     save_config,
     save_to_csv,
@@ -449,14 +451,22 @@ class MainApp:
         brand = ttk.Frame(bar, style="Surface.TFrame")
         brand.grid(row=0, column=0, sticky="w")
         size = p(33)
-        icon = tk.Canvas(brand, width=size, height=size, background=SURFACE, highlightthickness=0)
+        icon_path = Path(resource_base()) / "assets" / "course_table.png"
+        if icon_path.is_file():
+            self._window_icon = tk.PhotoImage(file=str(icon_path))
+            self.root.iconphoto(True, self._window_icon)
+            divisor = max(1, round(self._window_icon.width() / size))
+            self._header_icon = self._window_icon.subsample(divisor)
+            icon = ttk.Label(brand, image=self._header_icon, style="Surface.TLabel")
+        else:
+            icon = tk.Canvas(brand, width=size, height=size, background=SURFACE, highlightthickness=0)
+            rounded_rect(icon, 0, 0, size, size, p(9), fill=ACCENT)
+            rounded_rect(icon, p(8), p(10), p(25), p(25), p(3),
+                         outline=SURFACE, width=p(1.5), fill="")
+            icon.create_line(p(8), p(15), p(25), p(15), fill=SURFACE, width=p(1.5))
+            for x in (13, 20):
+                icon.create_line(p(x), p(8), p(x), p(12), fill=SURFACE, width=p(1.5))
         icon.pack(side="left", padx=(0, p(8)))
-        rounded_rect(icon, 0, 0, size, size, p(9), fill=ACCENT)
-        rounded_rect(icon, p(8), p(10), p(25), p(25), p(3),
-                     outline=SURFACE, width=p(1.5), fill="")
-        icon.create_line(p(8), p(15), p(25), p(15), fill=SURFACE, width=p(1.5))
-        for x in (13, 20):
-            icon.create_line(p(x), p(8), p(x), p(12), fill=SURFACE, width=p(1.5))
         ttk.Label(brand, text="课程课表", style="Brand.TLabel").pack(side="left")
 
         self.view = tk.StringVar(value="schedule")
