@@ -10,10 +10,21 @@ internal class OfflineStore(context: Context) {
     private val state = AtomicFile(File(context.filesDir, "schedule.json"))
     private val previous = AtomicFile(File(context.filesDir, "backup-before-restore.json"))
 
-    fun read(): JSONObject = try {
-        validateBackup(JSONObject(state.readFully().toString(Charsets.UTF_8)))
-    } catch (_: FileNotFoundException) {
-        emptyBackup()
+    private val legacy = AtomicFile(File(context.filesDir, "schedule-before-v2.json"))
+
+    fun read(): JSONObject {
+        val document = try {
+            JSONObject(state.readFully().toString(Charsets.UTF_8))
+        } catch (error: FileNotFoundException) {
+            if (state.baseFile.exists()) throw error
+            return emptyBackup()
+        }
+        if (document.optInt("schema_version") == 1 && !legacy.baseFile.exists()) {
+            val upgraded = validateBackup(JSONObject(document.toString()))
+            write(legacy, document)
+            return upgraded
+        }
+        return validateBackup(document)
     }
 
     fun save(document: JSONObject) = write(state, validateBackup(document))

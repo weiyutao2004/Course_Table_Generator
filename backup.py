@@ -11,7 +11,7 @@ import storage
 
 
 FORMAT = "course-table-backup"
-VERSION = 1
+VERSION = 2
 SETTINGS = ("term_start", "period_times", "reminder_enabled", "reminder_minutes")
 FILES = ("courses.json", "calendar.json", "config.json")
 
@@ -33,11 +33,13 @@ class Backup:
 def decode(data):
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise ValueError("请选择课程课表的完整备份文件")
-    if type(data.get("schema_version")) is not int or data["schema_version"] != VERSION:
+    if type(data.get("schema_version")) is not int or data["schema_version"] not in (1, VERSION):
         raise ValueError("此版本无法读取该备份格式")
     calendar = data.get("calendar")
     if not isinstance(calendar, dict) or not all(key in calendar for key in ("events", "holidays", "adjustments")):
         raise ValueError("备份缺少完整的日历数据")
+    if data["schema_version"] == 2 and "tasks" not in calendar:
+        raise ValueError("新版备份缺少待办列表")
     settings = data.get("settings")
     if not isinstance(settings, dict) or not all(key in settings for key in SETTINGS):
         raise ValueError("备份缺少完整的学期和作息设置")
@@ -91,7 +93,7 @@ def read(path):
 
 
 def write(path, backup):
-    reserved = {Path(storage.DATA_DIR).resolve() / name for name in (*FILES, ".backup-restore.pending.json")}
+    reserved = {Path(storage.DATA_DIR).resolve() / name for name in (*FILES, "calendar-before-v2.json", ".backup-restore.pending.json")}
     if Path(path).resolve() in reserved:
         raise ValueError("请选择独立的备份文件名，避免覆盖应用数据")
     storage._write_json(path, backup.to_dict())

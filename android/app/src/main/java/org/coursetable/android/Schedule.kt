@@ -9,6 +9,8 @@ import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
 internal const val FORMAT = "course-table-backup"
+internal val repeats = linkedMapOf("none" to "不重复", "daily" to "每天", "weekdays" to "工作日",
+    "weekly" to "每周", "biweekly" to "每两周")
 internal val defaultPeriods = listOf(
     "08:00" to "08:45", "08:55" to "09:40", "10:00" to "10:45", "10:55" to "11:40",
     "13:30" to "14:15", "14:25" to "15:10", "15:20" to "16:05", "16:15" to "17:00",
@@ -40,7 +42,7 @@ private fun integer(value: Any) = when (value) {
 }
 
 internal fun validateBackup(root: JSONObject): JSONObject {
-    require(root.opt("format") == FORMAT && root.opt("schema_version") == 1) { "请选择支持的完整课表备份" }
+    require(root.opt("format") == FORMAT && root.opt("schema_version") in listOf(1, 2)) { "请选择支持的完整课表备份" }
     val settings = root.getJSONObject("settings")
     require(settings.has("term_start")) { "备份缺少开学日期字段" }
     if (!settings.isNull("term_start")) {
@@ -92,15 +94,41 @@ internal fun validateBackup(root: JSONObject): JSONObject {
     }
 
     val calendar = root.getJSONObject("calendar")
-    for (name in listOf("events", "holidays", "adjustments")) {
+    if (root.getInt("schema_version") == 1) {
+        if (!calendar.has("tasks")) calendar.put("tasks", JSONArray())
+        root.put("schema_version", 2)
+    }
+    require(calendar.has("tasks")) { "新版备份缺少待办列表" }
+    for (name in listOf("events", "holidays", "adjustments", "tasks")) {
         val recordIds = mutableSetOf<String>()
         for (record in calendar.rows(name)) {
             val id = record.requiredString("id")
             require(id.isNotBlank() && recordIds.add(id)) { "日历 ID 缺失或重复" }
+            if (name == "events" || name == "tasks") {
+                record.validateText("course", "note", "kind")
+                require(record.requiredString("title").isNotBlank()) { "请输入名称" }
+                if (!record.isNull("reminder")) require(integer(record.get("reminder")) in 0..1440) {
+                    "提醒需提前 0–1440 分钟"
+                }
+            }
             when (name) {
+                "tasks" -> {
+                    require(record.optString("kind", "task") in listOf("task", "homework")) { "待办类型无效" }
+                    require(!record.has("done") || record.get("done") is Boolean) { "完成状态无效" }
+                    if (!record.isNull("due")) date(record.requiredString("due"))
+                    else require(record.isNull("due_time") && record.isNull("reminder")) { "请先选择截止日期" }
+                    if (!record.isNull("due_time")) clock(record.requiredString("due_time"))
+                }
                 "events" -> {
-                    require(record.requiredString("title").isNotBlank()) { "请输入事件名称" }
-                    date(record.requiredString("date"))
+                    val first = date(record.requiredString("date"))
+                    val repeat = record.optString("repeat", "none")
+                    require(repeat in repeats && record.optString("kind", "event") in listOf("event", "exam")) {
+                        "日程类型或重复规则无效"
+                    }
+                    require(repeat != "weekdays" || first.dayOfWeek.value <= 5) { "工作日重复请从周一至周五开始" }
+                    if (!record.isNull("until")) require(repeat != "none" && date(record.requiredString("until")) >= first) {
+                        "重复截止日期无效"
+                    }
                     val start = clock(record.requiredString("start"))
                     if (!record.isNull("end")) require(clock(record.requiredString("end")) > start) {
                         "结束时间必须晚于开始时间"
@@ -136,8 +164,8 @@ private fun JSONObject.validateText(vararg keys: String) {
 }
 
 internal fun emptyBackup() = obj(
-    "format" to FORMAT, "schema_version" to 1, "courses" to JSONArray(),
-    "calendar" to obj("events" to JSONArray(), "holidays" to JSONArray(), "adjustments" to JSONArray()),
+    "format" to FORMAT, "schema_version" to 2, "courses" to JSONArray(),
+    "calendar" to obj("tasks" to JSONArray(), "events" to JSONArray(), "holidays" to JSONArray(), "adjustments" to JSONArray()),
     "settings" to obj("term_start" to null, "period_times" to JSONArray(defaultPeriods.map { listOf(it.first, it.second) }),
         "reminder_enabled" to false, "reminder_minutes" to 30),
 )
@@ -176,9 +204,14 @@ internal class Schedule(private val data: JSONObject) {
     private val termStart = settings.optionalText("term_start").takeIf { it.isNotEmpty() }?.let(::date)
     private val firstMonday = termStart?.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
     private val courses = data.rows("courses")
+    val missingTerm = courses.isNotEmpty() && termStart == null
     private val events = calendar.rows("events")
     private val holidays = calendar.rows("holidays")
-    private val periods = settings.getJSONArray("period_times").arrays().map {
+    val tasks = calendar.rows("tasks").sortedWith(compareBy(
+        { it.optBoolean("done") }, { it.optionalText("due").ifBlank { "9999-12-31" } },
+        { it.optionalText("due_time").ifBlank { "23:59" } }, { it.getString("title") }
+    ))
+    val periods = settings.getJSONArray("period_times").arrays().map {
         clock(it.getString(0)) to clock(it.getString(1))
     }
     private val courseRoutes = routes("include_courses")
@@ -219,15 +252,37 @@ internal class Schedule(private val data: JSONObject) {
         }.map { it.getString("title") }
         val lessons = if (labels.isEmpty()) (courseRoutes[day] ?: listOf(day)).flatMap(::lessons) else emptyList()
         val eventDays = eventRoutes[day] ?: listOf(day)
-        val dated = events.filter { date(it.getString("date")) in eventDays }.map {
+        val dated = events.filter { event -> eventDays.any { occurs(event, it) } }.map {
             val end = it.optionalText("end").takeIf(String::isNotEmpty)?.let(::clock)
-            ScheduleItem(it.getString("id"), it.getString("title"), clock(it.getString("start")),
+            ScheduleItem(it.getString("id"), it.displayName(), clock(it.getString("start")),
                 end, it.optionalText("location"), it)
         }
         return DaySchedule(
             lessons.distinct().plus(dated).sortedWith(compareBy({ it.start }, { it.end ?: it.start }, { it.title })),
             labels, day in courseRoutes || day in eventRoutes,
         )
+    }
+
+    fun reminders(day: LocalDate): List<Alert> {
+        val result = mutableListOf<Alert>()
+        for (item in day(day).items) {
+            val event = item.event
+            val lead = if (event == null) {
+                if (!settings.getBoolean("reminder_enabled")) continue
+                settings.getInt("reminder_minutes")
+            } else {
+                if (event.isNull("reminder")) continue
+                event.getInt("reminder")
+            }
+            val key = if (event == null) "${item.id}:${item.title}" else "event:${item.id}"
+            result.add(Alert(item.start, key, item.title, lead))
+        }
+        for (task in tasks) {
+            if (task.optBoolean("done") || task.isNull("reminder") || task.optionalText("due") != day.toString()) continue
+            result.add(Alert(clock(task.optionalText("due_time").ifBlank { "23:59" }),
+                "task:" + task.getString("id"), task.displayName() + " 截止", task.getInt("reminder")))
+        }
+        return result.sortedBy { it.time }
     }
 
     private fun lessons(origin: LocalDate): List<ScheduleItem> {
@@ -246,4 +301,49 @@ internal class Schedule(private val data: JSONObject) {
             }
         }
     }
+}
+
+internal data class Alert(val time: LocalTime, val key: String, val title: String, val lead: Int)
+
+internal fun JSONObject.displayName(): String = when (optString("kind")) {
+    "exam" -> "考试 · "
+    "homework" -> "作业 · "
+    else -> ""
+} + getString("title")
+
+private fun occurs(event: JSONObject, day: LocalDate): Boolean {
+    val first = date(event.getString("date"))
+    if (day < first || (!event.isNull("until") && day > date(event.getString("until")))) return false
+    val days = ChronoUnit.DAYS.between(first, day)
+    return when (event.optString("repeat")) {
+        "daily" -> true
+        "weekdays" -> day.dayOfWeek.value <= 5
+        "weekly" -> days % 7 == 0L
+        "biweekly" -> days % 14 == 0L
+        else -> days == 0L
+    }
+}
+
+internal fun ScheduleItem.intersects(other: ScheduleItem): Boolean {
+    fun LocalTime.min() = hour * 60 + minute
+    fun ScheduleItem.finish() = end?.min() ?: start.min() + 1
+    return start.min() < other.finish() && other.start.min() < finish()
+}
+
+internal fun courseConflict(root: JSONObject, courseId: Int): String? {
+    val target = root.rows("courses").first { it.getInt("id") == courseId }
+    for (other in root.rows("courses")) {
+        if (other.getInt("id") == courseId) continue
+        for (a in target.rows("sessions")) for (b in other.rows("sessions")) {
+            val sameWeek = a.getJSONArray("weeks").arrays().any { x ->
+                b.getJSONArray("weeks").arrays().any { y -> x.getInt(0) <= y.getInt(1) && y.getInt(0) <= x.getInt(1) }
+            }
+            if (sameWeek && a.getJSONArray("periods").arrays().any { x ->
+                b.getJSONArray("periods").arrays().any { y ->
+                    x.getInt(0) == y.getInt(0) && x.getInt(1) <= y.getInt(2) && y.getInt(1) <= x.getInt(2)
+                }
+            }) return other.getString("course_name")
+        }
+    }
+    return null
 }

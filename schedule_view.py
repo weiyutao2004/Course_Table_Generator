@@ -2,7 +2,6 @@
 
 import datetime
 import tkinter as tk
-from dataclasses import replace
 from tkinter import ttk
 from zlib import crc32
 
@@ -15,11 +14,17 @@ from ui_style import (
 
 
 class ScheduleTableFrame(ttk.Frame):
-    def __init__(self, parent, appearance, on_course, on_event=None):
+    def __init__(self, parent, appearance, on_course, on_event=None, on_empty=None, on_day=None):
         super().__init__(parent, style="Surface.TFrame")
         self.appearance = appearance
         self.on_course = on_course
         self.on_event = on_event
+        self.on_empty = on_empty
+        self.on_day = on_day
+        self.hourly = False
+        self.columns = []
+        self.drag = None
+        self.reset_scroll = False
         self.day_labels = []
         self.early_row = self.late_row = 0
         self.days = [[] for _ in WEEKDAY_NAMES_CN]
@@ -52,7 +57,10 @@ class ScheduleTableFrame(ttk.Frame):
         )
         self.body.bind("<Configure>", self._queue_draw)
         self.bind("<Destroy>", self._cancel_draw)
+        self.body.bind("<ButtonPress-1>", self._press)
+        self.body.bind("<B1-Motion>", self._drag)
         self.body.bind("<ButtonRelease-1>", self._open_card)
+        self.header.bind("<ButtonRelease-1>", self._select_day)
         self.body.bind("<Motion>", self._hover)
         for canvas in (self.body, self.header, self.periods):
             for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
@@ -62,6 +70,12 @@ class ScheduleTableFrame(ttk.Frame):
         self.body.bind("<Left>", lambda _: self.body.xview_scroll(-1, "units"))
         self.body.bind("<Right>", lambda _: self.body.xview_scroll(1, "units"))
         self.resize_fonts()
+
+    def set_axis(self, hourly):
+        if self.hourly != hourly:
+            self.hourly = hourly
+            self.reset_scroll = True
+            self.resize_fonts()
 
     def resize_fonts(self):
         a = self.appearance
@@ -73,7 +87,7 @@ class ScheduleTableFrame(ttk.Frame):
         self.header.configure(height=self.header_height)
         self.periods.configure(width=self.period_width)
         self.corner.delete("all")
-        self.corner.create_text(self.period_width / 2, self.header_height / 2, text="节次",
+        self.corner.create_text(self.period_width / 2, self.header_height / 2, text="时间" if self.hourly else "节次",
                                 fill=MUTED, font=a.bold)
         self.corner.create_line(0, self.header_height - 1, self.period_width,
                                 self.header_height - 1, fill=LINE)
@@ -95,7 +109,11 @@ class ScheduleTableFrame(ttk.Frame):
                 for weekday, start, end, room, _ in course.slots(week)
                 if weekday == day
             }
-            self.days[day] = self._layout_day(slots.values())
+            values = slots.values()
+            if self.hourly:
+                values = [(self._minutes(self.period_times[a+1][0])/60, self._minutes(self.period_times[b][1])/60, c, r)
+                          for a, b, c, r in values]
+            self.days[day] = self._layout_day(values)
         self._queue_draw()
 
     def update_days(self, days, today, period_times):
@@ -107,14 +125,21 @@ class ScheduleTableFrame(ttk.Frame):
         events = [event for day in days for event in day.events]
         self.early_row = int(any(self._minutes(event.start.strftime("%H:%M")) < minutes[0][0] for event in events))
         self.late_row = int(any(self._minutes(event.start.strftime("%H:%M")) >= minutes[-1][1] for event in events))
+        if self.hourly:
+            self.early_row = self.late_row = 0
         for index, day in enumerate(days):
             slots = {(lesson.first_period - 1, lesson.last_period, lesson.course.id, lesson.classroom):
                      (lesson.first_period - 1, lesson.last_period, lesson.course, lesson.classroom)
                      for lesson in day.lessons}
             cards = list(slots.values())
+            if self.hourly:
+                cards = [(minutes[a][0]/60, minutes[b-1][1]/60, c, r) for a, b, c, r in cards]
             for event in day.events:
                 start, end = self._event_rows(event, minutes)
-                cards.append((start, end, replace(event, date=day.date), event.location))
+                if self.hourly:
+                    start = min(23.4, event.start.hour + event.start.minute/60)
+                    end = max(start + 0.6, event.end.hour + event.end.minute/60 if event.end else start)
+                cards.append((start, end, event, event.location))
             self.days[index] = self._layout_day(cards)
         self._queue_draw()
 
@@ -195,7 +220,11 @@ class ScheduleTableFrame(ttk.Frame):
             self.appearance.small.metrics("linespace") + p(12),
             min(p(76), self.body.winfo_height() // (NUM_PERIODS + self.early_row + self.late_row)),
         )
-        height = row_height * (NUM_PERIODS + self.early_row + self.late_row)
+        row_count = 24 if self.hourly else NUM_PERIODS + self.early_row + self.late_row
+        if self.hourly:
+            row_height = max(row_height, a.text_px(64))
+        self.row_height = row_height
+        height = row_height * row_count
         for canvas in (self.header, self.periods, self.body):
             canvas.delete("all")
         self._cards.clear()
@@ -205,6 +234,9 @@ class ScheduleTableFrame(ttk.Frame):
                               xscrollincrement=p(16))
         self.periods.configure(scrollregion=(0, 0, self.period_width, height),
                                yscrollincrement=p(16))
+        if self.reset_scroll:
+            self.body.yview_moveto(7 / 24 if self.hourly else 0)
+            self.reset_scroll = False
         self.header.xview_moveto(self.body.xview()[0])
         self.periods.yview_moveto(self.body.yview()[0])
 
@@ -220,10 +252,15 @@ class ScheduleTableFrame(ttk.Frame):
             self.body.create_line(right - 1, 0, right - 1, height, fill=LINE)
             left = right
 
-        for index in range(-self.early_row, NUM_PERIODS + self.late_row):
+        self.columns = columns
+        for index in range(-self.early_row, row_count - self.early_row):
             bottom = (index + self.early_row + 1) * row_height
             self.body.create_line(0, bottom - 1, width, bottom - 1, fill=LINE)
-            self._draw_period(index + 1, bottom - row_height, bottom)
+            if self.hourly:
+                self.periods.create_text(self.period_width / 2, bottom - row_height + p(14),
+                                         text=f"{index:02}:00", font=a.bold, fill=MUTED)
+            else:
+                self._draw_period(index + 1, bottom - row_height, bottom)
 
         for (left, day_width), groups in zip(columns, self.days):
             for lanes, cards in groups:
@@ -231,6 +268,13 @@ class ScheduleTableFrame(ttk.Frame):
                     self._draw_card(course, room, left + day_width * lane / lanes,
                                     left + day_width * (lane + 1) / lanes,
                                     (start + self.early_row) * row_height, (end + self.early_row) * row_height)
+
+        if self.hourly and self.today is not None:
+            left, w = columns[self.today]
+            now = datetime.datetime.now()
+            y = (now.hour + now.minute/60) * row_height
+            self.body.create_line(left, y, left+w, y, fill=ACCENT, width=2)
+            self.body.create_oval(left, y-3, left+6, y+3, fill=ACCENT, outline="")
 
     def _draw_day_heading(self, day, left, right):
         a = self.appearance
@@ -281,7 +325,7 @@ class ScheduleTableFrame(ttk.Frame):
         self._cards[tag] = course
         if isinstance(course, Event):
             bg, stripe, fg = "#fbe4f3", "#b13073", "#762052"
-            title, detail = course.title, course.time_label
+            title, detail = course.label, course.time_label
         else:
             color = crc32(course.course_name.encode("utf-8")) % len(COURSE_COLORS)
             bg, stripe, fg = COURSE_COLORS[color]
@@ -296,6 +340,8 @@ class ScheduleTableFrame(ttk.Frame):
         title = " ".join(title.split())
         lines = [self._fit_text(title, a.card, title_width)]
         two_lines_height = a.card.metrics("linespace") * 2
+        if bottom-top < a.card.metrics("linespace")+a.small.metrics("linespace")+p(6):
+            room = ""
         if room:
             two_lines_height += a.small.metrics("linespace")
         if lines[0] != title and bottom - top >= two_lines_height + p(8):
@@ -351,11 +397,66 @@ class ScheduleTableFrame(ttk.Frame):
     def _hover(self, _event):
         self.body.configure(cursor="hand2" if self._current_course() else "")
 
+    def _column(self, x):
+        x = self.body.canvasx(x)
+        return next((i for i, (left, w) in enumerate(self.columns) if left <= x < left+w), None)
+
+    def _select_day(self, event):
+        col = self._column(event.x)
+        if self.on_day and col is not None and self.week_start:
+            self.on_day(self.week_start + datetime.timedelta(days=col))
+
+    def _press(self, event):
+        col = self._column(event.x)
+        if col is not None and not self._current_course():
+            self.drag = (col, self.body.canvasy(event.y))
+
+    def _drag(self, event):
+        if self.drag:
+            col, y = self.drag
+            left, w = self.columns[col]
+            self.body.delete("selection")
+            self.body.create_rectangle(left+2, y, left+w-2, self.body.canvasy(event.y),
+                                       outline=ACCENT, width=2, dash=(5, 2), tags="selection")
+
+    def _new(self, col, y, target):
+        begin, finish = sorted((y / self.row_height, target / self.row_height))
+        dragged = abs(target - y) > 6
+        if self.hourly:
+            first = max(0, min(1439, int(begin*4)*15))
+            last = min(1439, max(first+15, int(finish*4+0.999)*15) if dragged else first+60)
+            period = min(self.period_times, key=lambda n: abs(self._minutes(self.period_times[n][0])-first))
+        else:
+            period = min(NUM_PERIODS, max(1, int(begin)+1-self.early_row))
+            final = min(NUM_PERIODS, max(period, int(finish)+1-self.early_row))
+            first = self._minutes(self.period_times[period][0])
+            last = self._minutes(self.period_times[final][1])
+            if begin < self.early_row:
+                first = max(0, first-60)
+                if not dragged:
+                    last = self._minutes(self.period_times[1][0])
+            if begin >= NUM_PERIODS+self.early_row:
+                first = self._minutes(self.period_times[NUM_PERIODS][1])
+                last = min(1439, first+60)
+        self.on_empty(col, datetime.time(*divmod(first, 60)),
+                      datetime.time(*divmod(last, 60)) if last > first else None, period)
+
     def _open_card(self, _event):
         self.body.focus_set()
+        if self.drag:
+            col, start = self.drag
+            self.drag = None
+            self.body.delete("selection")
+            if self.on_empty:
+                self._new(col, start, self.body.canvasy(_event.y))
+            return
         course = self._current_course()
         if isinstance(course, Event):
             if self.on_event:
-                self.on_event(course)
+                day = self._column(_event.x)
+                if day is not None and self.week_start:
+                    self.on_event(course, self.week_start + datetime.timedelta(days=day))
+                else:
+                    self.on_event(course)
         elif course is not None:
             self.on_course(course)

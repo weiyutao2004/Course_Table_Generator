@@ -34,7 +34,7 @@ class BackupTests(unittest.TestCase):
 
     def test_rejects_missing_calendar_and_future_version(self):
         value = backup.read(FIXTURE).to_dict()
-        for changed in (dict(value, calendar={}), dict(value, schema_version=2)):
+        for changed in (dict(value, calendar={}), dict(value, schema_version=3)):
             with self.assertRaises(ValueError):
                 backup.decode(changed)
 

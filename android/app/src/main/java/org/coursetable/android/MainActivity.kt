@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -33,9 +34,9 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.temporal.TemporalAdjusters
 
-private val ink = Color(0xFF202339)
-private val accent = Color(0xFF5141BD)
-private val paper = Color(0xFFF5F6FD)
+internal val ink = Color(0xFF202339)
+internal val accent = Color(0xFF5141BD)
+internal val paper = Color(0xFFF5F6FD)
 private val palette = lightColorScheme(primary = accent, background = paper, surface = Color.White,
     onSurface = ink, onBackground = ink, secondaryContainer = Color(0xFFEAE6FF))
 
@@ -70,8 +71,9 @@ class MainActivity : ComponentActivity() {
         var selectedDate by remember { mutableStateOf(LocalDate.now()) }
         var editor by remember { mutableStateOf<Editor?>(null) }
         var eventDetail by remember { mutableStateOf<JSONObject?>(null) }
-        var dateDialog by remember { mutableStateOf(false) }
-        var weekOverview by remember { mutableStateOf(false) }
+        var mode by remember { mutableStateOf("当天") }
+        var occurrence by remember { mutableStateOf<LocalDate?>(null) }
+        var courseDetail by remember { mutableStateOf<JSONObject?>(null) }
         var incoming by remember { mutableStateOf<JSONObject?>(null) }
         var pendingDelete by remember { mutableStateOf<Editor?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
@@ -80,6 +82,7 @@ class MainActivity : ComponentActivity() {
         val snackbar = remember { SnackbarHostState() }
 
         fun persist(candidate: JSONObject, restore: Boolean = false) {
+            if (busy) return
             val old = data
             busy = true
             scope.launch {
@@ -97,6 +100,13 @@ class MainActivity : ComponentActivity() {
                     snackbar.showSnackbar(if (restore) "已恢复完整备份" else "已保存")
                 }.onFailure { error = it.message ?: "无法保存数据" }
             }
+        }
+
+        fun toggle(task: JSONObject) {
+            val copy = JSONObject(data.toString())
+            val changed = JSONObject(task.toString()).put("done", !task.optBoolean("done"))
+            replaceRecord(copy.getJSONObject("calendar"), "tasks", changed, changed.getString("id"))
+            persist(copy)
         }
 
         val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -130,7 +140,7 @@ class MainActivity : ComponentActivity() {
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 NavigationBar(containerColor = Color.White) {
-                    listOf("课表" to "表", "课程" to "课", "校历" to "历", "设置" to "设").forEachIndexed { index, tab ->
+                    listOf("安排" to "日", "课程" to "课", "校历" to "历", "待办" to "✓", "设置" to "设").forEachIndexed { index, tab ->
                         NavigationBarItem(selected = index == page, onClick = { page = index },
                             icon = { Text(tab.second, fontWeight = FontWeight.SemiBold) }, label = { Text(tab.first) })
                     }
@@ -140,63 +150,25 @@ class MainActivity : ComponentActivity() {
             Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 18.dp)) {
                 Spacer(Modifier.height(12.dp))
                 when (page) {
-                    0 -> {
-                        val monday = selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-                        val actual = schedule.day(selectedDate)
-                        Title("周课表", if (schedule.week(selectedDate) != null) "第 ${schedule.week(selectedDate)} 周"
-                            else "按日期查看")
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { selectedDate = selectedDate.minusWeeks(1) }) { Text("‹ 上周") }
-                            TextButton(onClick = { dateDialog = true }) { Text(selectedDate.toString()) }
-                            TextButton(onClick = { selectedDate = selectedDate.plusWeeks(1) }) { Text("下周 ›") }
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            repeat(7) { index ->
-                                val day = monday.plusDays(index.toLong())
-                                val active = selectedDate == day
-                                Column(
-                                    Modifier.weight(1f).background(if (active) accent else Color.White, RoundedCornerShape(14.dp))
-                                        .clickable { selectedDate = day; weekOverview = false }.padding(vertical = 9.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    Text(weekdayNames[index].last().toString(), color = if (active) Color.White else ink)
-                                    Text(day.dayOfMonth.toString(), fontSize = 12.sp, color = if (active) Color.White else ink)
-                                }
+                    0 -> Planner(schedule, selectedDate, mode, busy, { mode = it }, { selectedDate = it },
+                        { if (!busy) editor = it }, { item, actual ->
+                            if (!busy) {
+                                if (item.event != null) {
+                                    occurrence = actual
+                                    eventDetail = item.event
+                                } else courseDetail = data.rows("courses").find { it.getInt("id").toString() == item.id }
                             }
+                        }, ::toggle)
+                    3 -> {
+                        Title("待办与作业", "待完成 ${schedule.tasks.count { !it.optBoolean("done") }} 项")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(enabled = !busy, onClick = { editor = Editor("tasks") }) { Text("＋ 待办") }
+                            OutlinedButton(enabled = !busy, onClick = { editor = Editor("tasks", special = true) }) { Text("＋ 作业") }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            TextButton(onClick = { selectedDate = LocalDate.now(); weekOverview = false }) { Text("回到今天") }
-                            TextButton(onClick = { weekOverview = !weekOverview }) { Text(if (weekOverview) "查看当天" else "全周概览") }
-                            TextButton(onClick = { editor = Editor("events") }, enabled = !busy) { Text("＋ 事件") }
-                        }
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                            if (weekOverview) {
-                                items(7) { index ->
-                                    val day = monday.plusDays(index.toLong())
-                                    val plan = schedule.day(day)
-                                    ItemCard("${weekdayNames[index]} · ${day.monthValue}/${day.dayOfMonth}",
-                                        plan.holidays.joinToString("、"),
-                                        plan.items.joinToString("\n") { "${it.start}  ${it.title}" }.ifBlank { "当天没有安排" }) {
-                                        selectedDate = day
-                                        weekOverview = false
-                                    }
-                                }
-                            } else {
-                                if (actual.holidays.isNotEmpty() || actual.adjusted) item {
-                                    ItemCard(actual.holidays.joinToString("、").ifBlank { "当天已调课" },
-                                        if (actual.holidays.isNotEmpty()) "假期停课" else "")
-                                }
-                                if (actual.items.isEmpty()) item { Empty("当天没有课程或事件") }
-                                items(actual.items) { item ->
-                                    ItemCard(item.title, timeLabel(item.start.toString(), item.end?.toString()),
-                                        item.detail, item.event != null) {
-                                        if (item.event != null) eventDetail = item.event
-                                        else data.rows("courses").find { it.getInt("id").toString() == item.id }
-                                            ?.let { editor = Editor("courses", it) }
-                                    }
-                                }
-                            }
+                        Spacer(Modifier.height(10.dp))
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (schedule.tasks.isEmpty()) item { Empty("写个标题即可保存，截止日期可稍后再选") }
+                            items(schedule.tasks) { task -> TaskCard(task, busy, { editor = it }, ::toggle) }
                         }
                     }
                     1 -> {
@@ -208,9 +180,9 @@ class MainActivity : ComponentActivity() {
                             { editor = Editor("courses", it) })
                     }
                     2 -> {
-                        Title("校历", "一次性事件与日期调整")
+                        Title("校历", "日程、考试与日期调整")
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            listOf("events" to "事件", "holidays" to "假期", "adjustments" to "调课").forEach { tab ->
+                            listOf("events" to "日程", "holidays" to "假期", "adjustments" to "调课").forEach { tab ->
                                 FilterChip(selected = calendarTab == tab.first, onClick = { calendarTab = tab.first },
                                     label = { Text(tab.second) })
                             }
@@ -222,16 +194,16 @@ class MainActivity : ComponentActivity() {
                             { schedule.eventDate(it) ?: LocalDate.MAX }, { it.getString("start") },
                         ))
                         RecordList(records, "暂无$label",
-                            { it.optString("title").ifBlank { if (it.getString("mode") == "swap") "日期互换" else "单向移动" } },
+                            { if (calendarTab == "events") it.displayName() else it.optString("title").ifBlank { if (it.getString("mode") == "swap") "日期互换" else "单向移动" } },
                             {
                                 when (calendarTab) {
                                     "events" -> "${schedule.eventDate(it) ?: "已被调课覆盖"}  " +
-                                        timeLabel(it.getString("start"), it.optionalText("end"))
+                                        timeLabel(it.getString("start"), it.optionalText("end")) + "  " + repeats[it.optString("repeat", "none")]
                                     "holidays" -> "${it.getString("start")} ～ ${it.getString("end")}"
                                     else -> "${it.getString("source")} → ${it.getString("target")}"
                                 }
                             },
-                            { if (calendarTab == "events") eventDetail = it else editor = Editor(calendarTab, it) })
+                            { if (calendarTab == "events") { occurrence = null; eventDetail = it } else editor = Editor(calendarTab, it) })
                     }
                     else -> {
                         Title("设置与备份", "课表保存在这台设备")
@@ -268,37 +240,61 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        courseDetail?.let { course ->
+            val name = course.getString("course_name")
+            AlertDialog(onDismissRequest = { courseDetail = null }, title = { Text(name) }, text = {
+                Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())) {
+                    Text(course.optionalText("teacher"))
+                    course.rows("sessions").forEach {
+                        val row = SessionDraft(it)
+                        Text("第 ${row.weeks} 周 · ${row.periods}  ${row.room}  ${row.teacher}")
+                    }
+                    schedule.tasks.filter { it.optionalText("course") == name && !it.optBoolean("done") }.forEach {
+                        TextButton(onClick = { courseDetail = null; editor = Editor("tasks", it) }) { Text(it.displayName()) }
+                    }
+                    TextButton(onClick = { courseDetail = null; editor = Editor("tasks", special = true, course = name) }) { Text("＋ 记作业") }
+                    TextButton(onClick = { courseDetail = null; editor = Editor("events", special = true, course = name) }) { Text("＋ 记考试") }
+                }
+            }, confirmButton = { TextButton(onClick = {
+                courseDetail = null; editor = Editor("courses", course)
+            }) { Text("编辑课程") } }, dismissButton = { TextButton(onClick = { courseDetail = null }) { Text("关闭") } })
+        }
         editor?.let { current ->
             EditDialog(current, data, selectedDate, busy, { editor = null }, { candidate -> persist(candidate) },
                 { pendingDelete = current })
         }
         eventDetail?.let { event ->
-            val effective = schedule.eventDate(event)
-            AlertDialog(onDismissRequest = { eventDetail = null }, title = { Text(event.getString("title")) },
+            val effective = occurrence ?: schedule.eventDate(event)
+            AlertDialog(onDismissRequest = { eventDetail = null }, title = { Text(event.displayName()) },
                 text = { Text(listOf(
                     "${effective ?: "已被调课覆盖"}  ${timeLabel(event.getString("start"), event.optionalText("end"))}",
                     if (effective?.toString() != event.getString("date")) "原日期 ${event.getString("date")}" else "",
-                    event.optionalText("location"), event.optionalText("note"),
-                ).filter(String::isNotBlank).joinToString("\n\n")) },
+                    event.optionalText("course"), event.optionalText("location"), event.optionalText("note"),
+                    if (event.optString("repeat", "none") != "none") "${repeats[event.getString("repeat")]} · 编辑或删除影响整组" else "",
+                    if (event.isNull("reminder")) "" else "提前 ${event.getInt("reminder")} 分钟提醒",
+                ).filter(String::isNotBlank).joinToString("\n\n"), Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())) },
                 confirmButton = { TextButton(onClick = { eventDetail = null; editor = Editor("events", event) }) { Text("编辑") } },
                 dismissButton = { if (effective != null) TextButton(onClick = {
                     selectedDate = effective
                     page = 0
                     eventDetail = null
-                    weekOverview = false
+                    mode = "当天"
                 }) { Text("查看所在日") } })
         }
         incoming?.let { pending ->
             AlertDialog(onDismissRequest = { if (!busy) incoming = null }, title = { Text("恢复完整备份") },
                 text = { val calendar = pending.getJSONObject("calendar"); Text(
-                    "课程 ${pending.rows("courses").size} 门 · 事件 ${calendar.rows("events").size} 个\n" +
+                    "课程 ${pending.rows("courses").size} 门 · 日程 ${calendar.rows("events").size} 个 · 待办 ${calendar.rows("tasks").size} 项\n" +
                         "假期 ${calendar.rows("holidays").size} 条 · 调课 ${calendar.rows("adjustments").size} 条\n\n" +
                         "恢复会替换现有课表和校历，并先保存恢复前的备份。") },
                 confirmButton = { Button(enabled = !busy, onClick = { persist(pending, restore = true) }) { Text("确认恢复") } },
                 dismissButton = { TextButton(enabled = !busy, onClick = { incoming = null }) { Text("取消") } })
         }
         pendingDelete?.let { selection ->
-            AlertDialog(onDismissRequest = { pendingDelete = null }, title = { Text("删除${labelFor(selection.kind)}？") },
+            AlertDialog(onDismissRequest = { pendingDelete = null }, title = {
+                    val series = selection.kind == "events" && selection.record?.optString("repeat", "none") != "none"
+                    Text(if (series) "删除整组重复日程？" else "删除${labelFor(selection.kind)}？")
+                },
                 confirmButton = {
                     Button(enabled = !busy, onClick = {
                         val copy = JSONObject(data.toString())
@@ -307,16 +303,6 @@ class MainActivity : ComponentActivity() {
                     }) { Text("删除") }
                 },
                 dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } })
-        }
-        if (dateDialog) {
-            var text by remember { mutableStateOf(selectedDate.toString()) }
-            var dateError by remember { mutableStateOf("") }
-            AlertDialog(onDismissRequest = { dateDialog = false }, title = { Text("跳转到日期") },
-                text = { Column { Field("日期（YYYY-MM-DD）", text) { text = it }; Text(dateError) } },
-                confirmButton = { Button(onClick = {
-                    runCatching { date(text.trim()) }.onSuccess { selectedDate = it; dateDialog = false }
-                        .onFailure { dateError = it.message.orEmpty() }
-                }) { Text("查看") } })
         }
         error?.let { message ->
             AlertDialog(onDismissRequest = { error = null }, title = { Text("操作未完成") }, text = { Text(message) },
@@ -338,7 +324,7 @@ private fun Empty(text: String) {
 }
 
 @Composable
-private fun ItemCard(title: String, label: String, detail: String = "", event: Boolean = false, action: (() -> Unit)? = null) {
+internal fun ItemCard(title: String, label: String, detail: String = "", event: Boolean = false, action: (() -> Unit)? = null) {
     val modifier = if (action == null) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().clickable(onClick = action)
     Card(modifier, shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = if (event) Color(0xFFFFE9F6) else Color.White)) {

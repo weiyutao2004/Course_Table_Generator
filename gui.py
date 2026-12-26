@@ -24,6 +24,7 @@ from tkinter import ttk, filedialog, font, messagebox
 from dataclasses import replace
 
 import backup
+import planner_ui as planner
 from calendar_data import Calendar
 from calendar_view import CalendarUI
 from logic import (
@@ -68,7 +69,7 @@ from ui_style import (
 class CourseInputFrame(ttk.Frame):
     """Edit course information and its weekly arrangements in one dialog."""
 
-    def __init__(self, parent, appearance, on_save, course=None):
+    def __init__(self, parent, appearance, on_save, course=None, rooms=(), slot=None):
         p = appearance.px
         super().__init__(parent, padding=p(18))
         self.on_save = on_save
@@ -93,35 +94,35 @@ class CourseInputFrame(ttk.Frame):
                 entry.insert(0, str(getattr(course, key)))
             self.entries[key] = entry
         self.name_entry = self.entries["course_name"]
-        ttk.Label(self, text="上课安排").grid(row=5, column=0, columnspan=2, sticky="w", pady=(p(3), p(4)))
-        editor = ttk.Frame(self)
-        editor.grid(row=6, column=0, columnspan=2, sticky="nsew")
-        self.sessions = tk.Text(
-            editor, width=43, height=5, wrap="word", font=appearance.body,
-            background=SURFACE, foreground=INK, insertbackground=INK,
-            relief="flat", highlightbackground=LINE, highlightcolor=ACCENT,
-            highlightthickness=1, padx=p(6), pady=p(4),
-        )
-        self.sessions.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(editor, orient="vertical", command=self.sessions.yview)
-        scrollbar.pack(side="right", fill="y")
-        self.sessions.configure(yscrollcommand=scrollbar.set)
-        if course:
-            rows = io.StringIO()
-            writer = csv.writer(rows, delimiter="|", lineterminator="\n")
-            for session in course.arrangements():
-                row = [format_week_range(session.weeks), format_periods(session.periods),
-                       session.classroom]
-                if session.teacher:
-                    row.append(session.teacher)
-                writer.writerow(row)
-            self.sessions.insert("1.0", rows.getvalue())
-        else:
-            self.sessions.insert("1.0", "2-11 | 周二3-4节 | ")
-        ttk.Label(self, text="每行一条：周数 | 节次 | 教室 | 教师（可选）\n例：2-4 | 周五1-4节 | 306教室",
-                  style="Muted.TLabel", wraplength=p(340), justify="left").grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=(p(5), 0)
-        )
+        self.arrangements = list(course.arrangements()) if course else []
+        self.rooms = rooms
+        self.slot = slot
+        self.manual = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self, text="批量文本录入", variable=self.manual,
+                        command=self._switch_input).grid(row=5, column=0, sticky="w")
+        self.pick = ttk.Button(self, text="＋ 点选排课", command=self.choose_slot)
+        self.pick.grid(row=5, column=1, sticky="e", pady=p(5))
+        self.grid_editor = ttk.Frame(self)
+        self.grid_editor.grid(row=6, column=0, columnspan=2, sticky="nsew")
+        self.table = ttk.Treeview(self.grid_editor, columns=("week", "time", "room", "teacher"),
+                                  height=4, selectmode="browse", show="headings")
+        for key, label, width in zip(self.table["columns"], ("周次", "节次", "教室", "教师"), (108, 135, 90, 82)):
+            self.table.heading(key, text=label)
+            self.table.column(key, width=p(width))
+        bar = ttk.Scrollbar(self.grid_editor, command=self.table.yview)
+        bar.pack(side="right", fill="y")
+        self.table.configure(yscrollcommand=bar.set)
+        self.table.pack(fill="both", expand=True)
+        self.table.bind("<Double-1>", lambda _: self.edit_slot())
+        self.table.bind("<Return>", lambda _: self.edit_slot())
+        self.slot_actions = ttk.Frame(self)
+        self.slot_actions.grid(row=7, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Button(self.slot_actions, text="编辑安排", command=self.edit_slot).pack(side="left")
+        ttk.Button(self.slot_actions, text="移除安排", command=self.remove_slot).pack(side="left")
+        self.sessions = tk.Text(self, width=43, height=6, wrap="word", font=appearance.body,
+                                background=SURFACE, foreground=INK, insertbackground=INK, relief="flat")
+        self.hint = ttk.Label(self, text="每行一条：周数 | 节次 | 教室 | 教师（选填）", style="Muted.TLabel")
+        self._rows()
         actions = ttk.Frame(self)
         actions.grid(row=8, column=0, columnspan=2, sticky="e", pady=(p(12), 0))
         ttk.Button(actions, text="取消", command=parent.destroy).pack(side="left", padx=(0, p(8)))
@@ -131,22 +132,84 @@ class CourseInputFrame(ttk.Frame):
         for entry in self.entries.values():
             entry.bind("<Return>", lambda _: self._save())
 
+    def _rows(self):
+        self.table.delete(*self.table.get_children())
+        for i, session in enumerate(self.arrangements):
+            self.table.insert("", "end", iid=str(i), values=(format_week_range(session.weeks),
+                              format_periods(session.periods), session.classroom, session.teacher))
+
+    def _parse(self):
+        rows = csv.reader(io.StringIO(self.sessions.get("1.0", "end-1c")),
+                          delimiter="|", skipinitialspace=True, strict=True)
+        result = []
+        for row in rows:
+            if not any(cell.strip() for cell in row):
+                continue
+            if not 2 <= len(row) <= 4:
+                raise ValueError(f"第 {rows.line_num} 行请填写周数和节次，教室与教师可留空")
+            weeks, periods, room, teacher = ([cell.strip() for cell in row] + [""] * 4)[:4]
+            try:
+                result.append(Session(parse_week_range(weeks), parse_periods(periods), room, teacher))
+                if not result[-1].weeks or not result[-1].periods:
+                    raise ValueError("周次和节次不能为空")
+            except ValueError as error:
+                raise ValueError(f"第 {rows.line_num} 行：{error}") from error
+        return result
+
+    def _switch_input(self):
+        if self.manual.get():
+            data = io.StringIO()
+            writer = csv.writer(data, delimiter="|", lineterminator="\n")
+            for session in self.arrangements:
+                writer.writerow([format_week_range(session.weeks), format_periods(session.periods),
+                                 session.classroom, session.teacher])
+            self.sessions.delete("1.0", "end")
+            self.sessions.insert("1.0", data.getvalue())
+            self.grid_editor.grid_remove()
+            self.slot_actions.grid_remove()
+            self.sessions.grid(row=6, column=0, columnspan=2, sticky="nsew")
+            self.hint.grid(row=7, column=0, columnspan=2, sticky="w")
+            self.pick.state(["disabled"])
+        else:
+            try:
+                self.arrangements = self._parse()
+            except (ValueError, csv.Error) as error:
+                self.manual.set(True)
+                messagebox.showerror("输入错误", str(error), parent=self)
+                return
+            self._rows()
+            self.sessions.grid_remove()
+            self.hint.grid_remove()
+            self.grid_editor.grid()
+            self.slot_actions.grid()
+            self.pick.state(["!disabled"])
+
+    def choose_slot(self, index=None):
+        def insert(session):
+            if index is None:
+                self.arrangements.append(session)
+            else:
+                self.arrangements[index] = session
+            self._rows()
+            selected = str(len(self.arrangements)-1 if index is None else index)
+            self.table.selection_set(selected)
+            self.table.see(selected)
+        existing = self.arrangements[index] if index is not None else None
+        planner.session_picker(self, insert, self.rooms, *(self.slot or ()), existing=existing)
+
+    def edit_slot(self):
+        if self.table.selection():
+            self.choose_slot(int(self.table.selection()[0]))
+
+    def remove_slot(self):
+        if self.table.selection():
+            self.arrangements.pop(int(self.table.selection()[0]))
+            self._rows()
+
     def _save(self):
         dialog = self.winfo_toplevel()
         try:
-            sessions = []
-            reader = csv.reader(io.StringIO(self.sessions.get("1.0", "end-1c")),
-                                delimiter="|", skipinitialspace=True, strict=True)
-            for row in reader:
-                if not any(cell.strip() for cell in row):
-                    continue
-                if not 2 <= len(row) <= 4:
-                    raise ValueError(f"第 {reader.line_num} 行请填写周数和节次，教室与教师可留空")
-                weeks, periods, classroom, teacher = ([cell.strip() for cell in row] + [""] * 4)[:4]
-                try:
-                    sessions.append(Session(parse_week_range(weeks), parse_periods(periods), classroom, teacher))
-                except ValueError as error:
-                    raise ValueError(f"第 {reader.line_num} 行：{error}") from error
+            sessions = self._parse() if self.manual.get() else list(self.arrangements)
             values = {key: entry.get().strip() for key, entry in self.entries.items()}
             try:
                 values["credits"] = float(values["credits"] or "0")
@@ -330,6 +393,7 @@ class MainApp:
             self.calendar = Calendar()
             self._calendar_error = error
 
+        self.hourly = tk.BooleanVar(value=False)
         self._build_header()
         self._build_content()
 
@@ -347,11 +411,30 @@ class MainApp:
 
         # 启动提醒检查（如果启用）
         self._update_reminder_state()
+        self._clock_day = datetime.date.today()
+        self.root.after(30000, self._tick)
+
+    def _tick(self):
+        today = datetime.date.today()
+        if self._clock_day != today:
+            if self.agenda.date == self._clock_day and self._visible_week_start():
+                if self.view.get() == "schedule":
+                    self.show_calendar_date(today)
+                else:
+                    self._set_to_actual_week()
+            if self.agenda.date == self._clock_day:
+                self.agenda.date = today
+            self._clock_day = today
+            self.refresh_schedule()
+        elif self.view.get() == "schedule":
+            self.agenda.refresh()
+            self.table_frame._queue_draw()
+        self.root.after(30000, self._tick)
 
     def _set_initial_geometry(self):
         p = self.appearance.px
         screen_width, screen_height = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        width = min(p(1232), int(screen_width * .91))
+        width = min(p(1380), int(screen_width * .91))
         height = min(p(838), int(screen_height * .86))
         left, top = (screen_width - width) // 2, (screen_height - height) // 2
         self.root.geometry(f"{width}x{height}+{left}+{top}")
@@ -378,7 +461,7 @@ class MainApp:
 
         self.view = tk.StringVar(value="schedule")
         navigation = ttk.Frame(bar, style="Surface.TFrame")
-        for value, label in (("schedule", "周课表"), ("courses", "课程管理"), ("events", "事件")):
+        for value, label in (("schedule", "周课表"), ("month", "月历"), ("tasks", "待办"), ("courses", "课程管理"), ("events", "日程")):
             ttk.Radiobutton(navigation, text=label, value=value, variable=self.view,
                             style="Nav.TRadiobutton", command=self._show_view).pack(
                 side="left", padx=(0, p(4))
@@ -400,14 +483,21 @@ class MainApp:
         menu.add_separator()
         menu.add_command(label="保存课表", command=lambda: self._save_courses(show_message=True))
         menu.add_command(label="显示本周课程", command=self._show_week_courses)
+        menu.add_command(label="查看今天所在周", command=lambda: self.show_calendar_date(datetime.date.today()))
         menu.add_command(label="学期与提醒设置…", command=self._open_settings)
         menu.add_command(label="作息时间表…", command=self._open_period_times)
         menu.add_command(label="假期与调课", command=lambda: self._open_view("rules"))
         menu.add_command(label="界面字号…", command=self._open_font_settings)
         menu.add_separator()
         menu.add_command(label="清空全部课程", command=self._clear_all)
-        ttk.Button(actions, text="＋ 添加课程", style="Primary.TButton",
-                   command=self._open_add_course).pack(side="left")
+        add = ttk.Button(actions, text="＋ 记一笔", style="Primary.TButton")
+        choices = tk.Menu(add, tearoff=False)
+        for key, name in (("task", "待办"), ("event", "日程"), ("homework", "作业"), ("exam", "考试")):
+            choices.add_command(label=name, command=lambda kind=key: planner.editor(self, kind))
+        choices.add_command(label="添加课程", command=self._open_add_course)
+        add.configure(command=lambda: choices.tk_popup(add.winfo_rootx(), add.winfo_rooty()+add.winfo_height()))
+        add.pack(side="right")
+        self.root.bind("<Control-n>", lambda _: planner.editor(self, "task"))
         tk.Frame(self.root, background=LINE, height=p(1)).pack(fill="x")
 
         def resize_header(_event=None):
@@ -435,7 +525,7 @@ class MainApp:
         self.schedule_page.rowconfigure(1, weight=1)
 
         toolbar = ttk.Frame(self.schedule_page)
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, p(12)))
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, p(12)))
         toolbar.columnconfigure(0, weight=1)
         self.week_heading = ttk.Label(toolbar, style="Title.TLabel")
         self.week_heading.grid(row=0, column=0, sticky="w")
@@ -455,6 +545,9 @@ class MainApp:
         )
         self.current_week_button.pack(side="left", padx=(p(8), 0))
 
+        ttk.Checkbutton(controls, text="按时间", variable=self.hourly,
+                        command=self.refresh_schedule).pack(side="left", padx=6)
+
         def resize_toolbar(_event=None):
             width = toolbar.winfo_width()
             controls_width = controls.winfo_reqwidth()
@@ -470,9 +563,43 @@ class MainApp:
         border = tk.Frame(self.schedule_page, background=LINE, padx=p(1), pady=p(1))
         border.grid(row=1, column=0, sticky="nsew")
         self.table_frame = ScheduleTableFrame(
-            border, self.appearance, self._show_course, self._show_event
+            border, self.appearance, self._show_course, self._show_event,
+            self._add_slot, self._select_day
         )
         self.table_frame.pack(fill="both", expand=True)
+        self.agenda = planner.Agenda(self.schedule_page, self)
+        self.agenda.grid(row=1, column=1, sticky="nsew", padx=(p(12), 0))
+        def fit_side(event):
+            if event.width >= self.appearance.text_px(1110):
+                self.agenda.grid()
+            else:
+                self.agenda.grid_remove()
+        self.schedule_page.bind("<Configure>", fit_side)
+        self.month_page = ttk.Frame(self.content)
+        self.month_agenda = planner.Agenda(self.month_page, self, month=True)
+        self.month_grid = planner.MonthGrid(self.month_page, datetime.date.today(), self.month_agenda.refresh, self)
+        self.month_page.columnconfigure(0, weight=1)
+        self.month_page.rowconfigure(0, weight=1)
+        self.month_grid.grid(row=0, column=0, sticky="nsew")
+        self.month_agenda.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
+        open_day = ttk.Button(self.month_page, text="查看所选日安排",
+                              command=lambda: self._show_day(self.month_grid.selected))
+        def fit_month(event):
+            if event.width < self.appearance.text_px(850):
+                self.month_agenda.grid_remove()
+                open_day.grid(row=1, column=0, sticky="ew")
+            else:
+                open_day.grid_remove()
+                self.month_agenda.grid()
+        self.month_page.bind("<Configure>", fit_month)
+        self.day_page = ttk.Frame(self.content)
+        back = ttk.Frame(self.day_page)
+        back.pack(fill="x", pady=(0, 5))
+        ttk.Button(back, text="‹ 返回月历", command=lambda: self._open_view("month")).pack(side="left")
+        ttk.Button(back, text="查看所在周", command=lambda: self.show_calendar_date(self.day_agenda.date)).pack(side="right")
+        self.day_agenda = planner.Agenda(self.day_page, self, month=True)
+        self.day_agenda.pack(fill="both", expand=True)
+        self.tasks = planner.TaskPage(self.content, self)
         self.course_list = CourseListFrame(
             self.content, self.appearance, self.manager,
             on_delete=self._delete_courses,
@@ -480,6 +607,7 @@ class MainApp:
         )
         self.calendar_ui = CalendarUI(self, self.content)
         self.pages = {
+            "month": self.month_page, "tasks": self.tasks, "day": self.day_page,
             "schedule": self.schedule_page, "courses": self.course_list,
             "events": self.calendar_ui.events, "rules": self.calendar_ui.rules,
         }
@@ -491,7 +619,10 @@ class MainApp:
             if key != name:
                 page.pack_forget()
         page = self.pages[name]
-        if name in ("events", "rules"):
+        if name == "month":
+            self.month_grid.refresh()
+            self.month_agenda.refresh()
+        if name in ("events", "rules", "tasks"):
             page.refresh()
         page.pack(fill="both", expand=True)
 
@@ -499,8 +630,27 @@ class MainApp:
         self.view.set(name)
         self._show_view()
 
-    def _show_event(self, event):
-        self.calendar_ui.show_event(event)
+    def _show_day(self, day):
+        self.day_agenda.refresh(day)
+        self._open_view("day")
+
+    def _select_day(self, day):
+        if self.agenda.winfo_ismapped():
+            self.agenda.refresh(day)
+        else:
+            self._show_day(day)
+
+    def _add_slot(self, weekday, start, end, period):
+        monday = self._visible_week_start()
+        if monday is None:
+            self._open_add_course(slot=(weekday, period, period, self._get_selected_week()))
+            return
+        day = monday + datetime.timedelta(days=weekday)
+        self.agenda.refresh(day)
+        planner.editor(self, day=day, start=start, end=end)
+
+    def _show_event(self, event, day=None):
+        self.calendar_ui.show_event(event, day)
 
     def resolve_calendar_day(self, date, calendar=None):
         calendar = self.calendar if calendar is None else calendar
@@ -525,6 +675,12 @@ class MainApp:
         return True
 
     def calendar_entry_date(self):
+        if self.view.get() == "month":
+            return self.month_grid.selected.isoformat()
+        if self.view.get() == "day":
+            return self.day_agenda.date.isoformat()
+        if self.view.get() == "schedule" and self.agenda.winfo_ismapped():
+            return self.agenda.date.isoformat()
         today = datetime.date.today()
         start = self._visible_week_start()
         if start is not None and not 0 <= (today - start).days <= 6:
@@ -545,6 +701,7 @@ class MainApp:
             return
         week = date_to_week(date, self.term_start) if self.term_start else 0
         self._calendar_week = None if week else monday
+        self.agenda.date = date
         self._open_view("schedule")
         if week:
             self.current_week.set(week)
@@ -582,12 +739,15 @@ class MainApp:
         dialog.grab_set()
         focus.focus_set()
 
-    def _open_add_course(self, course=None):
+    def _open_add_course(self, course=None, slot=None):
         dialog = self._open_dialog("编辑课程" if course else "添加课程")
         form = CourseInputFrame(dialog, self.appearance,
-                                lambda updated: self._on_course_added(updated, dialog), course)
+                                lambda updated: self._on_course_added(updated, dialog), course,
+                                sorted({s.classroom for c in self.manager.get_all() for s in c.arrangements() if s.classroom}), slot)
         form.pack(fill="both", expand=True)
-        self._place_dialog(dialog, form.name_entry)
+        self._place_dialog(dialog, form.name_entry, fit_screen=True)
+        if slot:
+            form.choose_slot()
 
     def _open_font_settings(self):
         p = self.appearance.px
@@ -652,8 +812,8 @@ class MainApp:
         ttk.Label(panel, text="学期与提醒", style="Title.TLabel").pack(anchor="w")
         ttk.Label(panel, text="学期起始日期").pack(anchor="w", pady=(p(12), p(4)))
         start = tk.StringVar(value=(self.term_start or datetime.date.today()).isoformat())
-        entry = ttk.Entry(panel, textvariable=start, width=24)
-        entry.pack(fill="x")
+        entry = planner.pickable(panel, start.get())
+        entry.master.pack(fill="x")
         ttk.Label(panel, text="日期格式  YYYY-MM-DD", style="Muted.TLabel").pack(anchor="w", pady=(p(4), 0))
 
         enabled = tk.BooleanVar(value=self.reminder_enabled)
@@ -671,7 +831,7 @@ class MainApp:
             if not value.isascii() or not value.isdecimal() or len(value) > 3 or not 1 <= int(value) <= 120:
                 messagebox.showerror("提醒时间无效", "请输入 1 到 120 之间的分钟数。", parent=dialog)
                 return
-            date = self._parse_term_start(start.get())
+            date = self._parse_term_start(entry.get())
             if date is None:
                 messagebox.showerror("日期错误", "请输入有效的起始日期，例如 2026-09-01。", parent=dialog)
                 return
@@ -703,7 +863,7 @@ class MainApp:
         panel = ttk.Frame(dialog, padding=p(17))
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, text="作息时间表", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(panel, text="填写每节的开始和结束时间（HH:MM）",
+        ttk.Label(panel, text="双击选择时间，也可手填 HH:MM",
                   style="Muted.TLabel").pack(anchor="w", pady=(p(3), p(9)))
         grid = ttk.Frame(panel)
         grid.pack(fill="x")
@@ -718,6 +878,7 @@ class MainApp:
                     entry = ttk.Entry(group, width=6, justify="center")
                     entry.grid(row=index, column=offset, padx=p(2), pady=p(2))
                     entry.insert(0, value)
+                    entry.bind("<Double-1>", lambda _, field=entry: planner.picker(field, True))
                     entries.append(entry)
                 fields[period] = entries
 
@@ -782,6 +943,11 @@ class MainApp:
 
         actions = ttk.Frame(panel)
         actions.pack(anchor="e", pady=(p(12), 0))
+        def related(kind):
+            dialog.destroy()
+            planner.editor(self, kind, course=course.course_name)
+        ttk.Button(actions, text="记作业", command=lambda: related("homework")).pack(side="left")
+        ttk.Button(actions, text="记考试", command=lambda: related("exam")).pack(side="left")
         ttk.Button(actions, text="编辑课程", command=edit).pack(side="left", padx=(0, p(7)))
         close = ttk.Button(actions, text="关闭", command=dialog.destroy)
         close.pack(side="left")
@@ -836,6 +1002,8 @@ class MainApp:
         if not self._save_courses(manager=staged):
             return False
         self.manager = staged
+        if not self.term_start and self.manager.get_all():
+            self._calendar_week = None
         self.course_list.manager = staged
         self.course_list.refresh()
         self.refresh_schedule()
@@ -862,9 +1030,20 @@ class MainApp:
     def refresh_schedule(self):
         """刷新课表显示。"""
         week = self._get_selected_week()
+        self.tasks.refresh()
+        if self.view.get() == "day":
+            self.day_agenda.refresh()
+        if self.view.get() == "month":
+            self.month_grid.refresh()
+            self.month_agenda.refresh()
         start = self._visible_week_start()
+        self.table_frame.set_axis(self.hourly.get())
+        day = self.agenda.date
+        if start and not 0 <= (day-start).days < 7:
+            day = start + datetime.timedelta(days=day.weekday())
+        self.agenda.refresh(day)
         date_view = self._calendar_week is not None
-        self.week_heading.configure(text="日期课表" if date_view else f"第 {week} 周")
+        self.week_heading.configure(text=f"{start.month} 月 {start.day} 日起" if date_view else f"第 {week} 周")
         self.week_spinbox.state(["disabled"] if date_view else ["!disabled"])
         self.current_week_button.configure(text=(
             "返回周次" if date_view else "回到本周" if self.term_start else "设置开学日期"
@@ -889,7 +1068,7 @@ class MainApp:
         events = sum(len(day.events) for day in days)
         summary = f"{count} 门课程" if count else "本周没有课程"
         if events:
-            summary += f" · {events} 个事件"
+            summary += f" · {events} 项日程"
         self.week_date_label.configure(text=f"{first_date} – {last_date}   ·   {summary}")
 
     def _on_week_changed(self, *_args):
@@ -925,14 +1104,20 @@ class MainApp:
         self.current_week.set(week)
 
     def _go_current_week(self):
-        if self._calendar_week is not None or self.term_start:
+        if self._calendar_week is not None:
+            self._calendar_week = None
+            self.refresh_schedule()
+        elif self.term_start:
             self._set_to_actual_week()
         else:
             self._open_settings()
 
     def _set_to_actual_week(self):
         self._calendar_week = None
+        self.agenda.date = datetime.date.today()
         actual = get_current_week(self.term_start) if self.term_start else 1
+        if self.term_start is None and not self.manager.get_all():
+            self._calendar_week = self.agenda.date - datetime.timedelta(days=self.agenda.date.weekday())
         self.week_spinbox.configure(to=min(max(60, actual), self._last_calendar_week()))
         self.current_week.set(actual)
 
@@ -1028,7 +1213,7 @@ class MainApp:
         try:
             incoming = backup.read(path)
             calendar = incoming.calendar
-            summary = (f"课程 {len(incoming.courses)} 门，事件 {len(calendar.events)} 个，"
+            summary = (f"课程 {len(incoming.courses)} 门，日程 {len(calendar.events)} 个，待办 {len(calendar.tasks)} 项，"
                        f"假期 {len(calendar.holidays)} 条，调课 {len(calendar.adjustments)} 条。")
             if not messagebox.askyesno(
                 "恢复完整备份", summary + "\n\n替换当前课表和校历？当前数据会先保存为恢复前备份。",
@@ -1118,8 +1303,13 @@ class MainApp:
         if self._reminder_job is not None:
             self.root.after_cancel(self._reminder_job)
             self._reminder_job = None
-        if self.term_start and self.reminder_enabled:
+        if self._has_reminders():
             self._reminder_job = self.root.after(100, self._poll_reminders)
+
+    def _has_reminders(self):
+        return (self.term_start and self.reminder_enabled or
+                any(event.reminder is not None for event in self.calendar.events) or
+                any(not task.done and task.reminder is not None for task in self.calendar.tasks))
 
     def _poll_reminders(self):
         self._reminder_job = None
@@ -1127,7 +1317,7 @@ class MainApp:
         upcoming = upcoming_classes(
             self.manager.get_all(), self.term_start, now, self.period_times, self.reminder_minutes,
             calendar=self.calendar,
-        )
+        ) if self.reminder_enabled else []
         recent = now.date().isoformat()
         self._notified = {key for key in self._notified if key[:10] >= recent}
         lines = []
@@ -1141,13 +1331,18 @@ class MainApp:
             when = f"{minutes} 分钟后（{starts}）" if minutes else f"现在（{starts}）"
             location = " · ".join(filter(None, (occurrence.classroom, occurrence.teacher)))
             lines.append(f"{when}  {occurrence.course.course_name}" + (f"\n{location}" if location else ""))
+        for when, identity, title, location in self.calendar.alerts(now):
+            key = f"{when.isoformat()}:{identity}"
+            if key not in self._notified:
+                self._notified.add(key)
+                lines.append(f"{when:%m/%d %H:%M}  {title}  {location}")
         if lines:
             try:
                 save_config({"reminder_history": sorted(self._notified)})
             except (OSError, ValueError):
                 pass
-            messagebox.showinfo("课前提醒", "\n\n".join(lines), parent=self.root)
-        if self._reminder_job is None and self.term_start and self.reminder_enabled:
+            messagebox.showinfo("课程与日程提醒", "\n\n".join(lines), parent=self.root)
+        if self._reminder_job is None and self._has_reminders():
             self._reminder_job = self.root.after(30000, self._poll_reminders)
 
 

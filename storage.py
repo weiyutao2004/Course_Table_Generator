@@ -119,7 +119,14 @@ def load_calendar():
 
 def save_calendar(calendar):
     ensure_data_dir()
-    _write_json(os.path.join(DATA_DIR, "calendar.json"), calendar.to_dict())
+    path = os.path.join(DATA_DIR, "calendar.json")
+    legacy = os.path.join(DATA_DIR, "calendar-before-v2.json")
+    if os.path.isfile(path) and not os.path.exists(legacy):
+        with open(path, encoding="utf-8") as stream:
+            original = json.load(stream)
+        if "tasks" not in original:
+            _write_json(legacy, original)
+    _write_json(path, calendar.to_dict())
 
 
 # ---------------------------------------------------------------------------

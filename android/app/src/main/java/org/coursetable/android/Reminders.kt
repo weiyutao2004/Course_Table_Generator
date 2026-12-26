@@ -31,11 +31,13 @@ internal object Reminders {
         alarm.cancel(pending)
         val data = runCatching { OfflineStore(context).read() }.getOrNull() ?: return
         val schedule = Schedule(data)
-        if (!schedule.settings.getBoolean("reminder_enabled")) return
+        val calendar = data.getJSONObject("calendar")
+        if (!schedule.settings.getBoolean("reminder_enabled") &&
+            calendar.rows("events").none { !it.isNull("reminder") } &&
+            schedule.tasks.none { !it.isNull("reminder") && !it.optBoolean("done") }) return
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
 
-        val lead = schedule.settings.getInt("reminder_minutes").toLong()
         val now = ZonedDateTime.now()
         val history = context.getSharedPreferences("reminder_history", Context.MODE_PRIVATE)
         val notified = history.getStringSet("sent", emptySet()).orEmpty()
@@ -44,26 +46,26 @@ internal object Reminders {
         val ready = mutableListOf<String>()
         for (offset in 0L..2L) {
             val day = now.toLocalDate().plusDays(offset)
-            for (lesson in schedule.day(day).items.filter { it.event == null }) {
-                val starts = ZonedDateTime.of(day, lesson.start, now.zone)
-                val key = "$day:${lesson.start}:${lesson.id}:${lesson.title}"
+            for (alert in schedule.reminders(day)) {
+                val starts = ZonedDateTime.of(day, alert.time, now.zone)
+                val key = "$day:${alert.time}:${alert.key}"
                 if (starts.isBefore(now.minusMinutes(1)) || key in notified) continue
-                val trigger = starts.minusMinutes(lead)
+                val trigger = starts.minusMinutes(alert.lead.toLong())
                 if (trigger > now) {
                     if (trigger < next) next = trigger
                 } else {
-                    ready.add("${starts.toLocalTime()}  ${lesson.title}")
+                    ready.add("$day ${alert.time}  ${alert.title}")
                     notified.add(key)
                 }
             }
         }
         if (ready.isNotEmpty()) {
             val notifications = context.getSystemService(NotificationManager::class.java)
-            notifications.createNotificationChannel(NotificationChannel(channel, "课前提醒", NotificationManager.IMPORTANCE_DEFAULT))
+            notifications.createNotificationChannel(NotificationChannel(channel, "课程与日程提醒", NotificationManager.IMPORTANCE_DEFAULT))
             val open = PendingIntent.getActivity(context, 2, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
             notifications.notify(1, NotificationCompat.Builder(context, channel)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("课前提醒")
+                .setContentTitle("课程与日程提醒")
                 .setContentText(ready.first())
                 .setStyle(NotificationCompat.BigTextStyle().bigText(ready.joinToString("\n")))
                 .setContentIntent(open).setAutoCancel(true).build())

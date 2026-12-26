@@ -1,4 +1,4 @@
-"""One-off events and date-based changes to the recurring timetable."""
+"""Personal schedules, tasks and date-based changes to the recurring timetable."""
 
 from __future__ import annotations
 
@@ -17,6 +17,40 @@ def parse_clock(value):
     return dt.time.fromisoformat(value)
 
 
+REPEATS = {"none": "不重复", "daily": "每天", "weekdays": "工作日", "weekly": "每周", "biweekly": "每两周"}
+
+
+def check_details(title, course, reminder):
+    if not isinstance(title, str) or not title.strip() or not isinstance(course, str):
+        raise ValueError("请填写名称，关联课程须为文字")
+    if reminder is not None and (type(reminder) is not int or not 0 <= reminder <= 1440):
+        raise ValueError("提醒需提前 0–1440 分钟")
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    title: str
+    kind: str = "task"
+    course: str = ""
+    due: Optional[dt.date] = None
+    due_time: Optional[dt.time] = None
+    done: bool = False
+    reminder: Optional[int] = None
+    note: str = ""
+
+    def __post_init__(self):
+        check_details(self.title, self.course, self.reminder)
+        if self.kind not in ("task", "homework") or type(self.done) is not bool or not isinstance(self.note, str):
+            raise ValueError("待办类型、状态或备注无效")
+        if not self.due and (self.due_time or self.reminder is not None):
+            raise ValueError("设置时间或提醒前请先选择截止日期")
+
+    @property
+    def deadline(self):
+        return dt.datetime.combine(self.due, self.due_time or dt.time(23, 59)) if self.due else None
+
+
 @dataclass(frozen=True)
 class Event:
     id: str
@@ -26,10 +60,34 @@ class Event:
     end: Optional[dt.time] = None
     location: str = ""
     note: str = ""
+    kind: str = "event"
+    course: str = ""
+    repeat: str = "none"
+    until: Optional[dt.date] = None
+    reminder: Optional[int] = None
+
+    def occurs(self, day):
+        if day < self.date or self.until and day > self.until:
+            return False
+        if self.repeat == "none":
+            return day == self.date
+        if self.repeat == "weekdays":
+            return day.weekday() < 5
+        interval = {"daily": 1, "weekly": 7, "biweekly": 14}[self.repeat]
+        return (day - self.date).days % interval == 0
+
+    @property
+    def label(self):
+        return ("考试 · " if self.kind == "exam" else "") + self.title
 
     def __post_init__(self):
-        if not isinstance(self.title, str) or not self.title.strip():
-            raise ValueError("请输入事件名称")
+        check_details(self.title, self.course, self.reminder)
+        if self.kind not in ("event", "exam") or self.repeat not in REPEATS:
+            raise ValueError("日程类型或重复规则无效")
+        if self.until and (self.until < self.date or self.repeat == "none"):
+            raise ValueError("重复截止日期无效")
+        if self.repeat == "weekdays" and self.date.weekday() >= 5:
+            raise ValueError("工作日重复请从周一至周五开始")
         if not isinstance(self.location, str) or not isinstance(self.note, str):
             raise ValueError("地点和备注必须是文字")
         if self.end is not None and self.end <= self.start:
@@ -83,19 +141,19 @@ class DaySchedule:
     holidays: Tuple[str, ...]
     adjusted: bool
 
-    def conflicts(self):
+    def conflicts(self, event_id=None):
         """Return pairs of titles that overlap after applying the rules."""
         def minutes(clock):
             return clock.hour * 60 + clock.minute
 
-        entries = [(minutes(item.start), minutes(item.end), item.course.course_name)
+        entries = [(minutes(item.start), minutes(item.end), item.course.course_name, None)
                    for item in self.lessons]
         for event in self.events:
             start = minutes(event.start)
             end = minutes(event.end) if event.end else start + 1
-            entries.append((start, end, event.title))
+            entries.append((start, end, event.title, event.id))
         return [(a[2], b[2]) for a, b in combinations(entries, 2)
-                if max(a[0], b[0]) < min(a[1], b[1])]
+                if (event_id is None or event_id in (a[3], b[3])) and max(a[0], b[0]) < min(a[1], b[1])]
 
 
 @dataclass(frozen=True)
@@ -103,6 +161,23 @@ class Calendar:
     events: Tuple[Event, ...] = ()
     holidays: Tuple[Holiday, ...] = ()
     adjustments: Tuple[Adjustment, ...] = ()
+    tasks: Tuple[Task, ...] = ()
+
+    def sorted_tasks(self):
+        return sorted(self.tasks, key=lambda t: (t.done, t.deadline or dt.datetime.max, t.title))
+
+    def alerts(self, now):
+        """Non-course reminders use local dates, independent of term settings."""
+        minute = now.replace(second=0, microsecond=0)
+        for offset in (0, 1):
+            day = now.date() + dt.timedelta(days=offset)
+            for event in self.day(day, (), None, {}).events:
+                when = dt.datetime.combine(day, event.start)
+                if event.reminder is not None and minute <= when <= now + dt.timedelta(minutes=event.reminder):
+                    yield when, f"event:{event.id}", event.label, event.location
+        for task in self.tasks:
+            if not task.done and task.reminder is not None and minute <= task.deadline <= now + dt.timedelta(minutes=task.reminder):
+                yield task.deadline, f"task:{task.id}", task.title + " 截止", task.course
 
     def with_record(self, collection, record):
         records = getattr(self, collection)
@@ -150,7 +225,7 @@ class Calendar:
         )
         unique = {} if holidays else {lesson.key: lesson for lesson in lessons}
         events = tuple(sorted(
-            (event for event in self.events if event.date in events_from.get(date, (date,))),
+            (event for event in self.events if any(event.occurs(origin) for origin in events_from.get(date, (date,)))),
             key=lambda event: (event.start, event.title),
         ))
         return DaySchedule(
@@ -170,7 +245,7 @@ class Calendar:
                 result[field.name] = value
             return result
         return {name: [encode(record) for record in getattr(self, name)]
-                for name in ("events", "holidays", "adjustments")}
+                for name in ("events", "holidays", "adjustments", "tasks")}
 
     @classmethod
     def from_dict(cls, data):
@@ -185,13 +260,18 @@ class Calendar:
             seen = set()
             for index, item in enumerate(items, 1):
                 try:
-                    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
                         raise ValueError("条目缺少 ID")
                     if item["id"] in seen:
                         raise ValueError("条目 ID 重复")
                     row = dict(item)
                     for key in dates:
-                        row[key] = dt.date.fromisoformat(row[key])
+                        if key in ("due", "until") and row.get(key) is None:
+                            continue
+                        value = dt.date.fromisoformat(row[key])
+                        if value.isoformat() != row[key]:
+                            raise ValueError("日期格式须为 YYYY-MM-DD")
+                        row[key] = value
                     for key in clocks:
                         if key == "start" or row.get(key) is not None:
                             row[key] = parse_clock(row.get(key))
@@ -202,7 +282,8 @@ class Calendar:
             return tuple(result)
 
         return cls(
-            records("events", Event, ("date",), ("start", "end")),
+            records("events", Event, ("date", "until"), ("start", "end")),
             records("holidays", Holiday, ("start", "end")),
             records("adjustments", Adjustment, ("source", "target")),
+            records("tasks", Task, ("due",), ("due_time",)),
         )

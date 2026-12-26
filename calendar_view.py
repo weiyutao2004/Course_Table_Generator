@@ -6,7 +6,8 @@ from dataclasses import replace
 from tkinter import messagebox, ttk
 from uuid import uuid4
 
-from calendar_data import Adjustment, Event, Holiday, parse_clock
+from calendar_data import Adjustment, Holiday, REPEATS
+import planner_ui
 from logic import parse_date_str
 from ui_style import INK, SURFACE
 
@@ -18,11 +19,11 @@ class CalendarPage(ttk.Frame):
         self.events = events
         self.rows = {}
         p = ui.app.appearance.px
-        ttk.Label(self, text="事件" if events else "假期与调课", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(self, text="日程与考试" if events else "假期与调课", style="Title.TLabel").pack(anchor="w")
         controls = ttk.Frame(self)
         controls.pack(fill="x", pady=(p(10), p(8)))
         buttons = (
-            (("添加事件", "events"),) if events
+            (("添加日程", "events"),) if events
             else (("添加假期", "holidays"), ("添加调课", "adjustments"))
         )
         for title, kind in buttons:
@@ -39,7 +40,7 @@ class CalendarPage(ttk.Frame):
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         headings = (
-            (("日期", 113), ("时间", 118), ("事件", 170), ("地点", 115), ("原日期", 113))
+            (("日期", 113), ("时间", 118), ("日程", 170), ("地点", 115), ("原日期", 113))
             if events else (("类型", 98), ("日期", 120), ("结束／目标日期", 140), ("名称／范围", 254))
         )
         self.widths = [width for _, width in headings]
@@ -80,7 +81,7 @@ class CalendarPage(ttk.Frame):
             for date, event in rows:
                 self._insert("events", event, (
                     date.isoformat() if date else "已被调课覆盖", event.time_label,
-                    event.title, event.location, event.date.isoformat() if event.date != date else "",
+                    event.label + (" · " + REPEATS[event.repeat] if event.repeat != "none" else ""), event.location, event.date.isoformat() if event.date != date else "",
                 ))
         else:
             for holiday in sorted(calendar.holidays, key=lambda item: (item.start, item.end)):
@@ -134,12 +135,13 @@ class CalendarUI:
         self.rules = CalendarPage(parent, self, events=False)
 
     def edit(self, kind, record=None):
-        labels = {"events": "事件", "holidays": "假期", "adjustments": "调课"}
+        if kind == "events":
+            planner_ui.editor(self.app, record.kind if record else "event", record)
+            return
+        labels = {"holidays": "假期", "adjustments": "调课"}
         title = ("编辑" if record else "添加") + labels[kind]
         dialog, panel = self._panel(title)
-        if kind == "events":
-            self._event_editor(dialog, panel, record)
-        elif kind == "holidays":
+        if kind == "holidays":
             self._holiday_editor(dialog, panel, record)
         else:
             self._adjustment_editor(dialog, panel, record)
@@ -157,6 +159,10 @@ class CalendarUI:
         row = ttk.Frame(frame)
         row.pack(fill="x", pady=p(3))
         ttk.Label(row, text=label, width=17).pack(side="left")
+        if "日期" in label:
+            entry = planner_ui.pickable(row, value)
+            entry.master.pack(side="left", fill="x", expand=True)
+            return entry
         entry = ttk.Entry(row, width=width)
         entry.insert(0, value)
         entry.pack(side="left", fill="x", expand=True)
@@ -177,32 +183,6 @@ class CalendarUI:
         ttk.Button(actions, text="保存", style="Primary.TButton", command=save).pack(side="right")
         ttk.Button(actions, text="取消", command=dialog.destroy).pack(side="right", padx=p(6))
         self.app._place_dialog(dialog, first, fit_screen=True)
-
-    def _event_editor(self, dialog, panel, event):
-        title = self._field(panel, "事件名称", event.title if event else "")
-        date = self._field(panel, "日期", event.date.isoformat() if event else self.app.calendar_entry_date())
-        start = self._field(panel, "开始时间", event.start.strftime("%H:%M") if event else "")
-        end = self._field(panel, "结束时间（可选）", event.end.strftime("%H:%M") if event and event.end else "")
-        location = self._field(panel, "地点（可选）", event.location if event else "")
-        ttk.Label(panel, text="备注（可选）").pack(anchor="w")
-        note = tk.Text(panel, width=32, height=3, wrap="word", font=self.app.appearance.body,
-                       background=SURFACE, foreground=INK)
-        note.pack(fill="both", expand=True)
-        if event:
-            note.insert("1.0", event.note)
-
-        def save():
-            try:
-                record = Event(
-                    event.id if event else uuid4().hex, title.get().strip(), self._date(date),
-                    parse_clock(start.get().strip()), parse_clock(end.get().strip()) if end.get().strip() else None,
-                    location.get().strip(), note.get("1.0", "end-1c").strip(),
-                )
-            except ValueError as error:
-                messagebox.showerror("事件信息无效", str(error), parent=dialog)
-                return
-            self._persist(dialog, "events", record)
-        self._edit_actions(dialog, panel, title, save, before=note)
 
     def _holiday_editor(self, dialog, panel, holiday):
         today = self.app.calendar_entry_date()
@@ -230,13 +210,13 @@ class CalendarUI:
         choices.pack(anchor="w")
         ttk.Radiobutton(choices, text="互换", variable=mode, value="swap").pack(side="left")
         ttk.Radiobutton(choices, text="单向移动", variable=mode, value="move").pack(side="left")
-        include = tk.BooleanVar(dialog, value=rule.include_events if rule else True)
+        include = tk.BooleanVar(dialog, value=rule.include_events if rule else False)
         include_courses = tk.BooleanVar(dialog, value=rule.include_courses if rule else True)
         keep = tk.BooleanVar(dialog, value=rule.keep_target if rule else True)
         scope = ttk.Frame(panel)
         scope.pack(anchor="w")
         ttk.Checkbutton(scope, text="调整课程", variable=include_courses).pack(side="left")
-        ttk.Checkbutton(scope, text="调整一次性事件", variable=include).pack(side="left")
+        ttk.Checkbutton(scope, text="也调整日程、考试", variable=include).pack(side="left")
         keep_button = ttk.Checkbutton(panel, text="保留目标日期原安排", variable=keep)
         keep_button.pack(anchor="w")
         keep_button.state(["disabled"] if mode.get() == "swap" else ["!disabled"])
@@ -335,17 +315,24 @@ class CalendarUI:
             dialog.destroy()
 
     def delete(self, kind, record):
-        if messagebox.askyesno("确认删除", "删除所选记录？", parent=self.app.root):
+        question = "删除整组重复日程？" if getattr(record, "repeat", "none") != "none" else "删除所选记录？"
+        if messagebox.askyesno("确认删除", question, parent=self.app.root):
             self.app.commit_calendar(self.app.calendar.without_record(kind, record.id), self.app.root)
 
-    def show_event(self, event):
+    def show_event(self, event, day=None):
         original = next((item for item in self.app.calendar.events if item.id == event.id), None)
         if original is None:
             return
-        actual = self.app.calendar.event_date(original)
-        dialog, panel = self._panel("事件详情")
+        actual = day or self.app.calendar.event_date(original)
+        dialog, panel = self._panel("日程详情")
         text = self._scroll_text(panel, 32, 6)
-        lines = [original.title, f"{actual or original.date}  {original.time_label}"]
+        lines = [original.label, f"{actual or original.date}  {original.time_label}"]
+        if original.course:
+            lines.append(f"关联课程：{original.course}")
+        if original.reminder is not None:
+            lines.append(f"提前 {original.reminder} 分钟提醒")
+        if original.repeat != "none":
+            lines.append(f"{original.date} 起 · {REPEATS[original.repeat]} · 至 {original.until or '长期'}")
         if actual is None:
             lines.append("已被调课规则覆盖")
         elif actual != original.date:
