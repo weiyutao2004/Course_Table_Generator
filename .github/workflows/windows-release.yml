@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 已推送的版本标签（例如 v1.1.0）
-        required: true
+        description: 已推送的版本标签；留空时构建所选分支
+        required: false
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-release-${{ inputs.tag }}
+  group: windows-release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -24,22 +24,30 @@ jobs:
       artifact: ${{ steps.version.outputs.artifact }}
 
     steps:
-      - name: 验证版本标签
+      - name: 确定构建版本
         id: version
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
-            throw '请输入 v1.1.0 这样的版本标签。'
+          if ([string]::IsNullOrEmpty($env:RELEASE_TAG)) {
+            $ref = $env:GITHUB_SHA
+            $version = $ref.Substring(0, 7)
+          } else {
+            if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
+              throw '请输入 v1.1.0 这样的版本标签，或留空构建分支。'
+            }
+            $ref = "refs/tags/$env:RELEASE_TAG"
+            $version = $env:RELEASE_TAG
           }
           "tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
-          "artifact=CourseTable-${env:RELEASE_TAG}-windows-x64" >> $env:GITHUB_OUTPUT
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "artifact=CourseTable-${version}-windows-x64" >> $env:GITHUB_OUTPUT
 
-      - name: 检出标签源码
+      - name: 检出源码
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: refs/tags/${{ steps.version.outputs.tag }}
+          ref: ${{ steps.version.outputs.ref }}
           persist-credentials: false
 
       - name: 安装 Python
@@ -50,10 +58,17 @@ jobs:
 
       - name: 打包为 Windows 应用
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           python -m pip install 'PyInstaller==6.22.3'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m PyInstaller --noconfirm --clean --onedir --windowed --name CourseTable main.py
+          $iconOptions = @('--icon', 'assets/course_table.ico', '--add-data', 'assets/course_table.png:assets')
+          # 兼容引入自定义图标之前的历史标签。
+          if ($env:RELEASE_TAG -and -not (Test-Path -LiteralPath 'assets')) {
+            $iconOptions = @()
+          }
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name CourseTable @iconOptions main.py
 
       - name: 验证 ZIP 可解压运行
         shell: pwsh
@@ -67,6 +82,37 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $testDir
           $env:APPDATA = Join-Path $testDir 'appdata'
           $exe = Join-Path $testDir 'CourseTable/CourseTable.exe'
+          if (Test-Path -LiteralPath 'assets/course_table.ico') {
+            $env:PACKAGED_EXE = $exe
+            @'
+          import os
+          import struct
+          from pathlib import Path
+
+          import pefile
+
+          exe = Path(os.environ["PACKAGED_EXE"])
+          source = Path("assets/course_table.ico").read_bytes()
+          frame_count = struct.unpack_from("<H", source, 4)[0]
+          expected = set()
+          for index in range(frame_count):
+              size, offset = struct.unpack_from("<II", source, 14 + 16 * index)
+              expected.add(source[offset:offset + size])
+
+          pe = pefile.PE(str(exe))
+          resources = next(entry for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries if entry.id == 3)
+          actual = {
+              pe.get_data(language.data.struct.OffsetToData, language.data.struct.Size)
+              for image in resources.directory.entries for language in image.directory.entries
+          }
+          if not expected or not expected <= actual:
+              raise SystemExit("Built EXE does not contain every supplied ICO frame.")
+          if (exe.parent / "_internal/assets/course_table.png").read_bytes() != Path("assets/course_table.png").read_bytes():
+              raise SystemExit("Packaged Tk window icon does not match the source PNG.")
+          print(f"Verified {len(expected)} embedded EXE icon frames and the packaged window icon.")
+          '@ | python -
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $app = Start-Process -FilePath $exe -WorkingDirectory $testDir -PassThru
           try {
             $deadline = (Get-Date).AddSeconds(30)
@@ -101,6 +147,7 @@ jobs:
 
   upload-draft:
     needs: build
+    if: needs.build.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

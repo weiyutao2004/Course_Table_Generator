@@ -66,9 +66,11 @@ Windows 从「更多」菜单操作，Android 从「设置」操作。先选择�
 
 ## Windows 打包与发布
 
-将 [打包工作流](.github/workflows/windows-release.yml) 放到默认分支后，在 GitHub 仓库打开 **Actions → Windows 打包 → Run workflow**。选择默认分支，输入已经推送的标签，例如 `v1.1.0`。工作流从该标签检出源码，生成 `CourseTable-v1.1.0-windows-x64.zip`，并在 Windows runner 解压验证程序能启动。
+在仓库打开 **Actions → Windows 打包 → Run workflow**。留空版本标签会打包所选分支，并将 ZIP 保存到 **Artifacts**。输入已推送的版本标签（例如 `v2.1.0`）会检出该标签的源码，并将 ZIP 上传到对应的 **Release 草稿**。已发布的标签不会被覆盖。
 
-在运行结果的 **Artifacts** 或对应的 **Release 草稿**下载 ZIP。解压后双击 `CourseTable/CourseTable.exe`，保留同目录的 `_internal`。Windows 实测通过后，再在草稿页面点击 **Publish release**。重复构建同一标签会更新草稿里的同名 ZIP；如该版本已正式发布，ZIP 仍可从 **Artifacts** 下载。
+打包流程将 `assets/course_table.ico` 嵌入 EXE，并将窗口图标 `assets/course_table.png` 放入 `_internal/assets`。在 Windows 上解压后，工作流会逐一核对 EXE 中各个尺寸的图标、窗口图标和程序启动状态。使用旧标签打包时，图标以该标签下的文件为准。
+
+从 **Artifacts** 或 **Release 草稿** 下载 ZIP。完整解压后双击 `CourseTable/CourseTable.exe`，保留同目录的 `_internal`。Windows 实测通过后，再在草稿页面点击 **Publish release**。
 
 ## 使用说明
 

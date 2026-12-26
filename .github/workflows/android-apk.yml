@@ -42,12 +42,16 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
 
-      - name: 验证签名并准备下载
+      - name: 验证签名和启动图标并准备下载
         shell: bash
         run: |
           set -euo pipefail
           apk=android/app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          aapt2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          "$aapt2" dump badging "$apk" | grep -F "icon='res/mipmap-anydpi-v26/ic_launcher.xml'"
+          "$aapt2" dump xmltree "$apk" --file AndroidManifest.xml | grep -F 'android:roundIcon('
+          unzip -p "$apk" 'res/drawable-*/launcher_icon.png' | cmp - android/app/src/main/res/drawable-nodpi/launcher_icon.png
           cp -- "$apk" CourseTable-Android-debug.apk
 
       - name: 上传 Android APK
